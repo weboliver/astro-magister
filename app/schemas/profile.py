@@ -33,6 +33,7 @@ class ProfileOut(BaseModel):
     residence_timezone: Optional[str] = None
     isadmin: Optional[bool] = None
     is_poweruser: Optional[bool] = None
+    must_change_password: Optional[bool] = None
 
 
 class ProfileIn(BaseModel):

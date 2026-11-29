@@ -1,12 +1,16 @@
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from app.services import auth as auth_service
-from app.routers.auth import _get_user_from_request
+from app.routers.auth import _get_user_from_request, require_authenticated_user
 
-router = APIRouter()
+# PR-01 (Phase 54.2): every handler below only checks the login itself. Without the
+# router-level dependency a locked account (must_change_password) could read, create,
+# change and delete person data. The dependency inherits the lock from
+# require_authenticated_user; the 401 check in each body stays as the second line.
+router = APIRouter(dependencies=[Depends(require_authenticated_user)])
 
 
 class PersonBase(BaseModel):

@@ -1,14 +1,15 @@
-name: astronex
+name: ${ASTRONEX_PROJECT_NAME:-astronex}
 
 services:
   db:
     image: postgres:16-alpine
-    container_name: astronex-db
+    container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-db
     # D-07: no-new-privileges für alle sechs Services; db bleibt Root (D-06).
     security_opt:
       - no-new-privileges:true
-    env_file:
-      - ../.env
+    # Kein `env_file: ../.env` (WR-10): PostgreSQL liest ausschließlich POSTGRES_*; die
+    # Werte unten kommen aus der Compose-Interpolation (`--env-file .env` im Aufruf).
+    # Vorher stand hier das komplette Secret-Set (inkl. ADMIN_PASSWORD) in der Umgebung.
     environment:
       POSTGRES_DB: ${DB_NAME}
       POSTGRES_USER: ${DB_USER}
@@ -18,7 +19,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     networks:
-      astronex_internal:
+      internal:
         ipv4_address: ${NETWORK_IP_PREFIX:-172.28.0}.10
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
@@ -28,7 +29,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: astronex-redis
+    container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-redis
     # D-07: no-new-privileges für alle sechs Services; redis bleibt Root (D-06).
     security_opt:
       - no-new-privileges:true
@@ -36,7 +37,7 @@ services:
     volumes:
       - redis_data:/data
     networks:
-      astronex_internal:
+      internal:
         ipv4_address: ${NETWORK_IP_PREFIX:-172.28.0}.11
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -52,7 +53,7 @@ services:
       # und `docker ps` nennt für den Container nur eine sha256-ID statt "astronex-api:dev".
       provenance: false
     image: astronex-api:dev
-    container_name: astronex-api
+    container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-api
     # Härtung (Phase 45, CONT-02/D-01/D-07):
     # `cap_drop: ALL` nimmt dem Prozess das komplette Docker-Default-Capability-Set —
     # die API braucht keine davon. Ein `cap_add` gibt es hier bewusst nicht.
@@ -101,6 +102,10 @@ services:
       MIGRATE_IF_EMPTY_ONLY: "1"
       FORCE_MIGRATIONS: "0"
       SEED_E2E_USER: "${SEED_E2E_USER:-0}"
+      # Phase 54.2, D-07: Pfad des Frisch-Markers (Datei auf dem tmpfs /tmp, weil das
+      # Rootfs read_only ist). Das Init-Skript liest denselben Namen mit demselben
+      # Default; die API beansprucht die Datei beim Admin-Bootstrap.
+      ASTRONEX_FRESH_MARKER: "/tmp/astronex-db-fresh"
       BYPASS_CAPTCHA: "${BYPASS_CAPTCHA:-false}"
       PYTHONUNBUFFERED: "1"
       PYTHONPATH: /workspace
@@ -114,7 +119,7 @@ services:
     volumes:
       - ../:/workspace
     networks:
-      astronex_internal:
+      internal:
         ipv4_address: ${NETWORK_IP_PREFIX:-172.28.0}.12
     command: >
       /bin/sh -c "
@@ -129,28 +134,31 @@ services:
       "
 
   frontend:
-    image: node:20-alpine
-    container_name: astronex-frontend
+    image: node:24-alpine
+    container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-frontend
     # D-07: no-new-privileges für alle sechs Services; frontend bleibt Root (D-06).
     security_opt:
       - no-new-privileges:true
     working_dir: /workspace/app/frontend
-    env_file:
-      - ../.env
-    volumes:
-      - ../:/workspace
-    networks:
-      astronex_internal:
-        ipv4_address: ${NETWORK_IP_PREFIX:-172.28.0}.13
+    # Kein `env_file: ../.env` (WR-10): der Service brauchte nur DEBUG (Startzweig) und
+    # die VITE_*-Werte, bekam aber das komplette Secret-Set. Vite liest die Repo-`.env`
+    # zusätzlich selbst über `envDir: '../..'` aus dem Bind-Mount.
     environment:
+      DEBUG: "${DEBUG:-false}"
       CHOKIDAR_USEPOLLING: "true"
       VITE_PROXY_TARGET: http://api:8000
       VITE_TURNSTILE_SITE_KEY: "${VITE_TURNSTILE_SITE_KEY:-}"
+      VITE_ALLOWED_HOSTS: "${VITE_ALLOWED_HOSTS:-}"
+    volumes:
+      - ../:/workspace
+    networks:
+      internal:
+        ipv4_address: ${NETWORK_IP_PREFIX:-172.28.0}.13
     # Phase 48 / D-12: `npm ci` liest ausschließlich den getrackten
     # `app/frontend/package-lock.json`, schreibt ihn nie und validiert die Sync mit
-    # `package.json`. Gemessen 2026-11-18 in `node:20-alpine` (node v20.20.2,
-    # npm 10.8.2): `npm ci` 5,03 s, `node_modules` 79,9 MB, `npm run build` grün
-    # (`✓ built in 4.06s`). Den abgelösten Install-Befehl nennt dieser Kommentar
+    # `package.json`. Neu gemessen 2026-11-23 in `node:24-alpine` (node v24.22.3,
+    # npm 11.19.1): `npm ci` 6 s, `node_modules` 82 MB (`du -sm`), `npm run build`
+    # grün (`✓ built in 3.49s`). Den abgelösten Install-Befehl nennt dieser Kommentar
     # bewusst nicht — die Zählung im Akzeptanzkriterium misst die Datei mit.
     command: >
       /bin/sh -c "
@@ -164,8 +172,8 @@ services:
       "
 
   wiki-builder:
-    image: node:20-alpine
-    container_name: astronex-wiki-builder
+    image: node:24-alpine
+    container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-wiki-builder
     # D-07: no-new-privileges für alle sechs Services; wiki-builder bleibt Root (D-06).
     security_opt:
       - no-new-privileges:true
@@ -173,7 +181,7 @@ services:
     volumes:
       - ../:/workspace
     networks:
-      astronex_internal:
+      internal:
         ipv4_address: ${NETWORK_IP_PREFIX:-172.28.0}.14
     command: node /workspace/docker/wiki-build-server.js
     healthcheck:
@@ -188,7 +196,7 @@ services:
       dockerfile: nginx.Dockerfile
       provenance: false
     image: astronex-nginx:letsencrypt
-    container_name: astronex-nginx
+    container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-nginx
     # D-07: no-new-privileges für alle sechs Services.
     # Härtung (Phase 45, CONT-01/CONT-02/D-09): nginx läuft als UID 1000
     # (`USER 1000:1000` im Dockerfile — eine Wahrheit, kein `user:` hier) und bindet
@@ -210,8 +218,22 @@ services:
         condition: service_healthy
       frontend:
         condition: service_started
-    env_file:
-      - ../.env
+    # Kein `env_file: ../.env` (WR-10): das Entrypoint liest nur die Werte unten. Als
+    # internetzugewandter Container bekam nginx vorher das komplette Secret-Set
+    # (ADMIN_PASSWORD, DB_PASSWORD, API_KEY …) in seine Prozessumgebung.
+    environment:
+      DEBUG: "${DEBUG:-false}"
+      DEV_HTTPS_HOSTS: "${DEV_HTTPS_HOSTS:-}"
+      DEV_SSL_CERT_PATH: "${DEV_SSL_CERT_PATH:-}"
+      DEV_SSL_KEY_PATH: "${DEV_SSL_KEY_PATH:-}"
+      LETSENCRYPT_DOMAINS: "${LETSENCRYPT_DOMAINS:-}"
+      # Altname: nginx-entrypoint.sh liest ihn weiterhin als Fallback.
+      LETSENCRYPT_DOMAIN: "${LETSENCRYPT_DOMAIN:-}"
+      LETSENCRYPT_EMAIL: "${LETSENCRYPT_EMAIL:-}"
+      LETSENCRYPT_STAGING: "${LETSENCRYPT_STAGING:-0}"
+      NGINX_SERVER_NAME: "${NGINX_SERVER_NAME:-}"
+      NGINX_CANONICAL_SOURCES: "${NGINX_CANONICAL_SOURCES:-}"
+      NGINX_CANONICAL_HOST: "${NGINX_CANONICAL_HOST:-}"
     ports:
       - "80:80"
       - "443:443"
@@ -221,7 +243,7 @@ services:
       - ./certs:/etc/nginx/dev-certs:ro
       - ../:/workspace:ro
     networks:
-      astronex_internal:
+      internal:
         ipv4_address: ${NETWORK_IP_PREFIX:-172.28.0}.15
 
 networks:
@@ -229,18 +251,18 @@ networks:
   # NETWORK_IP_PREFIX sind die ersten drei Oktette von NETWORK_SUBNET; daraus werden
   # die statischen Container-IPs .10 bis .15 gebildet. Ist NETWORK_IP_PREFIX nicht
   # gesetzt, leiten docker/build.sh, start.sh und update.sh ihn aus NETWORK_SUBNET ab.
-  astronex_internal:
-    name: ${NETWORK_NAME:-astronex_internal}
+  internal:
+    name: ${NETWORK_NAME:-${ASTRONEX_PROJECT_NAME:-astronex}_internal}
     ipam:
       config:
         - subnet: ${NETWORK_SUBNET:-172.28.0.0/16}
 
 volumes:
   postgres_data:
-    name: docker_postgres_data
+    name: ${ASTRONEX_VOLUME_PREFIX:-docker}_postgres_data
   redis_data:
-    name: docker_redis_data
+    name: ${ASTRONEX_VOLUME_PREFIX:-docker}_redis_data
   letsencrypt_data:
-    name: docker_letsencrypt_data
+    name: ${ASTRONEX_VOLUME_PREFIX:-docker}_letsencrypt_data
   certbot_webroot:
-    name: docker_certbot_webroot
+    name: ${ASTRONEX_VOLUME_PREFIX:-docker}_certbot_webroot

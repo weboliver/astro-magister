@@ -11,6 +11,7 @@ import { streamInterpret } from '../hooks/useInterpretationStream'
 import { streamFollowup, deleteInterpretation } from '../hooks/useInterpretations'
 import { normalizeAdditionalQuestion } from '../utils/aiPrompt'
 import { formatDateTimeValue } from '../utils/dateTime'
+import { createPickerOptions } from '../utils/pickerLocale'
 
 const sharedTransitsCache = new Map()
 const STORAGE_KEY = 'astronex_transits_payload'
@@ -568,7 +569,7 @@ export default function Transits() {
       <label style={{ marginBottom: 20, marginRight: 20 }}>Datum &amp; Uhrzeit</label>
       <Flatpickr
         value={tdatetimeLocal}
-        options={{ enableTime: true, enableSeconds: true, time_24hr: true, dateFormat: 'Y-m-d H:i:S' }}
+        options={createPickerOptions()}
         style={{ width: '100%', maxWidth: 395 }}
         onChange={(dates) => {
           const date = dates && dates[0]

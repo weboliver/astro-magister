@@ -1,8 +1,9 @@
+from datetime import timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import jwt, JWTError
+import jwt
 
 import app.config as app_config
 from app.schemas.auth import *
@@ -323,15 +324,25 @@ def _extract_access_token(request: Request) -> str | None:
 def _get_user_from_request(request: Request):
     """Extract user from request Authorization header or cookies.
 
+    A locked account counts as anonymous (fail closed): the helper is imported directly
+    by routers that do not carry the auth dependency, and every present and future direct
+    caller must not see a user whose initial password is still unchanged (PR-01). The
+    four escape hatches use :func:`get_current_user` and are unaffected.
+
     Args:
         request: FastAPI Request with Authorization header or access cookie.
 
     Returns:
-        User dict if valid token found, None otherwise.
+        User dict if a valid token for an unlocked account is found, None otherwise.
     """
     token = _extract_access_token(request)
     if token:
-        return _get_user_from_token(token)
+        user = _get_user_from_token(token)
+        if not user:
+            return None
+        if auth_service.is_password_change_required(user['id']):
+            return None
+        return user
     return None
 
 
@@ -354,10 +365,10 @@ def _get_user_from_token(token: str):
         data = jwt.decode(
             token,
             app_config.SECRET_KEY,
-            algorithms=[app_config.ALGORITHM if hasattr(app_config,'ALGORITHM') else 'HS256'],
+            algorithms=[auth_service.ALGORITHM],
             audience=TOKEN_AUDIENCE[0],
         )
-    except JWTError:
+    except jwt.InvalidTokenError:
         return None
     # AUTH-03: Check if token is blacklisted
     token_jti = data.get('jti')
@@ -366,16 +377,43 @@ def _get_user_from_token(token: str):
     if is_token_blacklisted(token_jti):
         return None
     uid = data.get('sub')
-    if uid:
-        return auth_service.get_user_by_id(int(uid))
-    return None
+    if not uid:
+        return None
+    user = auth_service.get_user_by_id(int(uid))
+    if not user:
+        return None
+    # PR-02: after a forced password change every access token issued before
+    # ``password_changed_at`` is worthless, including foreign ones. A missing ``iat``
+    # counts as old (fail closed). ``iat`` has whole seconds, so a token from the same
+    # second as the change stays valid — the fresh own pair is issued after the commit.
+    changed_at = user.get('password_changed_at')
+    if changed_at is not None:
+        # ``get_user_by_id`` reads the ORM ``DateTime(timezone=True)`` column; SQLAlchemy
+        # yields ``datetime`` or ``None`` for both dialects used in this repo (PostgreSQL
+        # and sqlite+pysqlite). An ``isinstance(changed_at, str)`` branch was therefore
+        # unreachable (IN-01); the tzinfo normalisation below is still needed — SQLite
+        # returns a naive datetime.
+        if changed_at.tzinfo is None:
+            changed_at = changed_at.replace(tzinfo=timezone.utc)
+        try:
+            issued_at = int(data['iat'])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if issued_at < int(changed_at.timestamp()):
+            return None
+    return user
 
 
-def require_authenticated_user(
+def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
 ):
-    """Dependency to require authenticated user.
+    """Resolve the authenticated user — like require_authenticated_user, but without the lock.
+
+    This is the authentication half of the auth dependency. It deliberately contains no
+    password-change check: the four escape hatches (GET /auth/profile,
+    POST /auth/change-password, POST /auth/logout, POST /auth/logout-refresh) must stay
+    reachable while the lock is active (Phase 54.2, D-11/P-10).
 
     Args:
         request: FastAPI Request to check cookies.
@@ -398,6 +436,28 @@ def require_authenticated_user(
             user = _get_user_from_token(cookie_token)
     if not user:
         raise _unauthorized_exception()
+    return user
+
+
+def require_authenticated_user(user=Depends(get_current_user)):
+    """Dependency to require an authenticated user without the password-change lock.
+
+    This is the single lock layer (Phase 54.2, D-11/P-10): every reader of protected
+    routes goes through here and inherits the ``403 password_change_required`` answer.
+    The four documented escape hatches hang directly on :func:`get_current_user`.
+
+    Args:
+        user: User dict from get_current_user.
+
+    Returns:
+        User dict for an authenticated, unlocked user.
+
+    Raises:
+        HTTPException: 401 if not authenticated, 403 if the initial password still
+            has to be replaced.
+    """
+    if auth_service.is_password_change_required(user['id']):
+        raise HTTPException(status_code=403, detail='password_change_required')
     return user
 
 
@@ -511,8 +571,11 @@ def update_provider_config(payload: ProviderConfigIn, user=Depends(require_admin
 
 
 @router.post('/auth/logout')
-def logout(request: Request, response: Response, user=Depends(require_authenticated_user)):
+def logout(request: Request, response: Response, user=Depends(get_current_user)):
     """Logout and invalidate tokens (blacklist access token, revoke refresh tokens).
+
+    Hangs on :func:`get_current_user`, not on the locked dependency: a locked account
+    must be able to log out (D-11/P-10).
 
     Args:
         request: FastAPI Request to get the access token from — the same parser the
@@ -532,13 +595,13 @@ def logout(request: Request, response: Response, user=Depends(require_authentica
             data = jwt.decode(
                 token,
                 app_config.SECRET_KEY,
-                algorithms=[app_config.ALGORITHM if hasattr(app_config,'ALGORITHM') else 'HS256'],
+                algorithms=[auth_service.ALGORITHM],
                 options={"verify_aud": False},
             )
             token_jti = data.get('jti')
             if token_jti:
                 blacklist_token(token_jti, expires_in_seconds=app_config.ACCESS_TOKEN_EXPIRE_MINUTES * 60)
-        except JWTError:
+        except jwt.InvalidTokenError:
             pass
     auth_service.revoke_user_refresh_tokens(user['id'])
     _clear_auth_cookies(response)
@@ -559,11 +622,24 @@ def get_roles(user=Depends(require_authenticated_user)):
 
 
 @router.post('/auth/change-password')
-def change_password(payload: ChangePasswordIn, user=Depends(require_authenticated_user)):
+async def change_password(
+    payload: ChangePasswordIn,
+    response: Response,
+    user=Depends(get_current_user),
+):
     """Change user password.
+
+    Hangs on :func:`get_current_user`, not on the locked dependency: the forced password
+    change is the lock's own way out (D-11/P-10).
+
+    Ein erzwungener Wechsel widerruft alle Refresh-Tokens des Kontos und stellt dieser
+    Antwort ein frisches Cookie-Paar mit, damit die eigene Sitzung ohne Neuanmeldung
+    weiterlaeuft (D-13/PR-02). Der Antwortkoerper traegt weiterhin **keine** Tokens —
+    Bearer-Clients melden sich nach dem erzwungenen Wechsel neu an.
 
     Args:
         payload: ChangePasswordIn with old_password and new_password.
+        response: FastAPI Response to reissue the auth cookies on a forced change.
         user: Authenticated user from dependency.
 
     Returns:
@@ -575,15 +651,26 @@ def change_password(payload: ChangePasswordIn, user=Depends(require_authenticate
     password_error = validate_password_strength(payload.new_password)
     if password_error:
         raise HTTPException(status_code=400, detail=password_error)
-    ok = auth_service.change_password(user['id'], payload.old_password, payload.new_password)
+    ok, was_required = auth_service.change_password(user['id'], payload.old_password, payload.new_password)
     if not ok:
         raise HTTPException(status_code=400, detail='Old password incorrect or error')
+    if was_required:
+        auth_service.revoke_user_refresh_tokens(user['id'])
+        user_row = await get_user_by_id_async(user['id'])
+        if user_row is None:
+            raise _unauthorized_exception()
+        access_token = await issue_access_token(user_row)
+        refresh_token = auth_service.create_refresh_token(user['id'])
+        _set_auth_cookies(response, access_token, refresh_token)
     return {'status': 'ok'}
 
 
 @router.get('/auth/profile', response_model=ProfileOut)
-def get_profile(user=Depends(require_authenticated_user)):
+def get_profile(user=Depends(get_current_user)):
     """Get current user profile.
+
+    Hangs on :func:`get_current_user`, not on the locked dependency: the frontend guard
+    reads ``must_change_password`` from exactly this answer (D-11/D-14/P-10).
 
     Args:
         user: Authenticated user from dependency.

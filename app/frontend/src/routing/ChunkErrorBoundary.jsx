@@ -77,3 +77,17 @@ export default function ChunkErrorBoundary() {
 
   return <div className="app-page-loading">Lade die Seite neu …</div>
 }
+
+/**
+ * `ErrorBoundary` der Layout-Route: Fällt die Hülle selbst aus, rendert die Fehleransicht ohne
+ * `AppShell`. Seit `body{margin:0}` liegt der Seitenrand (8 px) auf `.app-shell` — dieselbe Klasse
+ * hier, damit die Ansicht nicht randlos am Viewport klebt.
+ * @returns {React.ReactElement} Ladehinweis oder Fehleransicht im Seitenrand
+ */
+export function ShellErrorBoundary() {
+  return (
+    <div className="app-shell">
+      <ChunkErrorBoundary />
+    </div>
+  )
+}

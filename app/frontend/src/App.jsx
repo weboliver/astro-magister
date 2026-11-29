@@ -566,7 +566,7 @@ export default function App() {
   const primaryGroups = NAV_PRIMARY.filter((entry) => entry.kind === 'group')
 
   return (
-    <div>
+    <div className="app-shell">
       {/* Erstes fokussierbares Element der Seite. `preventDefault` + `focus()` statt
           Hash-Sprung: ein `#main`-Sprung erzeugte im SPA-Router einen Verlaufseintrag und eine
           Location-Änderung, die Fokus-Effekt und `ScrollRestoration` mitlesen. */}

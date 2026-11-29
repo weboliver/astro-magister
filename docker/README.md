@@ -11,6 +11,51 @@ Basic Docker usage is documented in the main [README.md](../README.md).
 This file covers advanced topics: the nginx reverse proxy, Let's Encrypt HTTPS and the non-root
 hardening of the stack.
 
+## Second stack (`ASTRONEX_PROJECT_NAME`)
+
+Container names, network and volumes are derived from the project name. `ASTRONEX_PROJECT_NAME`
+selects it (default `astronex`), so a second, fully separate stack — for example a throwaway
+environment for a real first start — can run next to the default one:
+
+```bash
+ASTRONEX_PROJECT_NAME=uat docker/build.sh
+ASTRONEX_PROJECT_NAME=uat docker/start.sh
+ASTRONEX_PROJECT_NAME=uat docker/stop.sh
+```
+
+| Object | `astronex` (default) | `uat` |
+|---|---|---|
+| Compose project | `astronex` | `uat` |
+| Containers | `astronex-api`, `astronex-db`, … | `uat-api`, `uat-db`, … |
+| Network | `astronex_internal` | `uat_internal` |
+| Postgres volume | `docker_postgres_data` | `uat_postgres_data` |
+| Certificate volumes | `docker_letsencrypt_data`, `docker_certbot_webroot` | `uat_letsencrypt_data`, `uat_certbot_webroot` |
+
+The default name deliberately keeps the historical `docker_*` volume names — they come from the
+directory name. Switching to `astronex_*` would separate existing installations from their data. A
+non-default name gets its own prefix; otherwise it would mount the default stack's database.
+
+Two limits remain:
+
+- **Ports** are not part of the name: `5433` (Postgres), `80` and `443` (nginx) are fixed. A second
+  stack therefore cannot run in parallel on the same host; use a separate Docker daemon
+  (Docker-in-Docker, another host or VM) for an isolated environment, or change the ports in
+  `docker/docker-compose.yml` first. The same applies to `NETWORK_SUBNET`: two stacks on one host
+  need different subnets.
+- **Image tags** (`astronex-api:dev`, `astronex-nginx:letsencrypt`) stay project-independent. Images
+  are build output, not runtime state; both stacks may use the same image.
+
+`ASTRONEX_PROJECT_NAME` belongs in the process environment, not in the `.env`: the scripts pass it
+to Compose as `--project-name` and export the derived values. A line in `.env` would have no effect
+on the project name and would create a second source of truth.
+
+## Compiled extension (`_pysw.so`)
+
+`_pysw.so` is gitignored, so a fresh clone does not contain it and the API fails at import without it.
+`docker/build.sh` (and `docker/start.sh` / `docker/update.sh`) provide it from the shipped precompiled
+variant before the stack starts: `_pysw_ubuntu.so` on x86-64, `_pysw_arm.so` on aarch64. An existing
+`_pysw.so` — for example from your own `make` in `ext/ext64` — is never overwritten.
+
 ## Docker network
 
 The stack joins a private bridge network whose name, subnet and IP block come from the `.env`:
@@ -170,9 +215,10 @@ the container-hardening requirements.
 ### Ownership of the certificate volumes
 
 Both certificate volumes stay named volumes and keep their content; only their ownership is set to
-the container user. They are called literally `docker_letsencrypt_data` and
-`docker_certbot_webroot`: they carry explicit `name:` keys in `docker/docker-compose.yml` and are
-therefore **not** prefixed with the project name.
+the container user. They carry explicit `name:` keys in `docker/docker-compose.yml` and follow the
+same prefix rule as the other volumes: `docker_letsencrypt_data` / `docker_certbot_webroot` for the
+default stack, `<project>_letsencrypt_data` / `<project>_certbot_webroot` for a second stack (see
+"Second stack" above).
 
 `docker/build.sh` repairs that ownership idempotently **before** the containers start, and skips the
 step for service-scoped calls that do not involve `nginx` (for example `docker/build.sh api`). The
@@ -180,7 +226,9 @@ repair always runs `chown -R 1000:1000` and prints `[build] <volume>: setze Owne
 per volume — checking the volume root's UID alone missed half-repaired volumes, where `live/` and
 `archive/` were still root-owned.
 
-Emergency manual repair — same image, same mechanism, only if `docker/build.sh` is not an option:
+Emergency manual repair — same image, same mechanism, only if `docker/build.sh` is not an option
+(the default stack; with `ASTRONEX_PROJECT_NAME` set, replace the volume names with
+`<project>_letsencrypt_data` / `<project>_certbot_webroot`):
 
 ```bash
 docker run --rm -u 0 --mount type=volume,source=docker_letsencrypt_data,target=/mnt,volume-nocopy \
@@ -325,8 +373,8 @@ The `--force-recreate` is not optional: a plain `docker/build.sh frontend` leave
 Compose configuration did not change running, so `npm ci` does not run again. `docker/build.sh` passes
 the flag through to `up -d`, the same mechanism the mkcert flow documents. `npm ci` reads
 `package-lock.json` only, never writes it, and aborts when `package.json` and the lock are out of sync;
-measured on 2026-11-19 in `node:20-alpine`: `added 178 packages, and audited 179 packages in 4s`,
-`node_modules` 79.9 MB.
+measured on 2026-11-23 in `node:24-alpine`: `added 179 packages, and audited 180 packages in 6s`,
+`node_modules` 82 MB (`du -sm`).
 
 There is deliberately **no** guard and **no** named volume for `node_modules`. Both would introduce
 exactly the stale class this phase removes: a guard needs its own trust decision, and a named volume
@@ -335,12 +383,12 @@ start, recreating the container after a lock commit is mandatory rather than cos
 
 ### Audit
 
-The dependency audit is part of the maintainers' local gate for the runtime path: exit `0` green,
-exit `1` at least one runtime finding (lines prefixed `python:`/`npm:`), exit `2` precondition
-missing. The Python section audits the image's site-packages in a throwaway container; the npm
-section runs `npm audit --omit=dev` against the checked-in lock. The two justified advisory
-exceptions are documented in the private repository this tree is mirrored from — this file
-deliberately does not repeat them.
+The dependency audit is part of the maintainers' local gate: exit `0` green, exit `1` at least one
+finding (lines prefixed `python:`/`npm:`), exit `2` precondition missing. The Python section audits
+the image's site-packages in a throwaway container. The npm section runs the full `npm audit` — dev
+dependencies included — against the checked-in locks of both npm trees, `app/frontend` and `app/wiki`.
+There are no advisory exceptions: every reported vulnerability turns the gate red. The audit scope is
+documented in the private repository this tree is mirrored from.
 
 ---
 

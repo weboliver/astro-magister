@@ -1,7 +1,7 @@
 /* Der Gradient kommt seit Phase 40 aus `--app-body-gradient`, das das blockierende Kopfskript
    im <head> aus der Zodiac-Palette setzt. Das Literal bleibt ausschließlich als Fallback ohne
    JavaScript stehen. `shell.css` definiert kein `body` und kein `:root`. */
-body{font-family:Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial;background:var(--app-body-gradient, radial-gradient(circle at top right,rgba(215,239,232,.7),transparent 28%),linear-gradient(180deg,#f4efe4 0%,#fbf9f4 44%,#f4f7fb 100%));background-attachment:fixed}
+body{margin:0;font-family:Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial;background:var(--app-body-gradient, radial-gradient(circle at top right,rgba(215,239,232,.7),transparent 28%),linear-gradient(180deg,#f4efe4 0%,#fbf9f4 44%,#f4f7fb 100%));background-attachment:fixed}
 nav a{color:#fff}
 input{padding:6px;margin:6px 0;width:94%}
 button{padding:8px 12px}

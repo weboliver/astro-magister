@@ -121,12 +121,17 @@ Development — test suite, local gate and developer tooling — lives in the pr
 
 ## Docker
 
-Start all services (PostgreSQL, API, Frontend, Nginx):
+Start all services (PostgreSQL, API, Frontend, Nginx) from the repository root:
 
 ```bash
-cd docker
-docker compose --env-file ../.env up --build
+docker/build.sh
 ```
+
+`docker/build.sh` is the documented entry point: it creates a missing `.env` from
+`.env.example` — including `SECRET_KEY`, `DB_PASSWORD` and the bootstrap admin's `ADMIN_PASSWORD` — and
+prints the initial admin password exactly once. An existing `.env` is never modified. The script wraps
+the `docker compose` invocation (project name, `--env-file`, compose file); do not call `docker compose`
+directly for building or starting — without those parameters a second container set is created.
 
 Access points:
 - App: http://localhost/
@@ -156,8 +161,7 @@ Access points:
 Requires `LETSENCRYPT_DOMAINS` and `LETSENCRYPT_EMAIL`. Domain must be publicly reachable with ports 80 and 443 open. Does not work for `localhost` or `.local`.
 
 ```bash
-cd docker
-docker compose --env-file ../.env up --build -d nginx
+docker/build.sh nginx
 ```
 
 ### Local HTTPS (development)
@@ -167,13 +171,20 @@ mkdir -p docker/certs
 mkcert -key-file docker/certs/yourserver.local-key.pem \
        -cert-file docker/certs/yourserver.local.pem \
        yourserver.local localhost 127.0.0.1 ::1
-cd docker
-docker compose up -d --build --force-recreate nginx
+docker/build.sh nginx --force-recreate
 ```
 
 Requires `DEBUG=true` and `DEV_HTTPS_HOSTS=yourserver.local localhost` in `.env`.
 
 ### Make admin user (after docker setup)
+
+On a fresh database the first stack start creates the account `admin` automatically: username `admin`,
+initial password from `ADMIN_PASSWORD` in the `.env` (printed exactly once by `docker/build.sh`), and the
+first login forces a password change.
+
+The SQL below is only the fallback for the case where a **normal** account named `admin` already
+exists — for example on a database pre-filled with `SEED_USERS=1`. Such an account is not promoted, so
+no admin was created. Run it once inside the database container:
 
 ```bash
 docker exec -it astronex-db sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "
@@ -373,11 +384,11 @@ Swiss Ephemeris documentation: https://github.com/aloistr/swisseph/blob/master/r
 - **Swiss Ephemeris 2025 engine** — the `pysw`/`_pysw.so` C extension (built from `ext/ext64`) powers every calculation, on desktop and API alike.
 - **GTK3 desktop app** — `astronex/` with Cairo chart rendering (`astronex/drawing/`), multi-tab GUI (`astronex/gui/`), and print/PDF/PNG output (`astronex/surfaces/`).
 - **FastAPI REST API** — routers in `app/routers/` for date/time conversion, planet positions, houses, ascendant, fixed stars, nodes, synastry, transits, interpretations, auth, locations, timezone, persons, wiki, theme, glyphs, and more.
-- **React/Vite web frontend** — `app/frontend/` SPA (React 18 + Vite 7) with Playwright end-to-end tests.
+- **React/Vite web frontend** — `app/frontend/` SPA (React 18 + Vite 7, Node 24) with Playwright end-to-end tests.
 - **PostgreSQL + Redis** — SQLAlchemy models with Alembic migrations, seeded via `scripts/docker_init_postgres.sh`.
 - **Authentication & roles** — JWT auth via `fastapi-users`, bcrypt password hashing, admin/power-user roles.
 - **AI-assisted interpretations** — pluggable chat providers (`app/services/providers/`): Mistral and Perplexity, with Redis-backed caching.
-- **Built-in wiki** — categorized wiki entries with a dedicated `wiki-builder` container.
+- **Built-in wiki** — categorized wiki entries with a dedicated `wiki-builder` container (Astro 7).
 - **Fixed star support** — optional `sefstars.txt` download enables fixed star calculations.
 - **Let's Encrypt HTTPS** — automated certificate issuance and renewal for the nginx reverse proxy.
 - **Localization** — desktop app ships `en`, `es`, `ca`, `de` translations (`astronex/locale/`).

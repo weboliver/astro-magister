@@ -179,7 +179,7 @@ astronex/
 │   ├── schemas/         # Pydantic request/response models
 │   ├── static/          # Sign/planet/aspect name tables (English templates + German names)
 │   ├── frontend/        # React/Vite SPA (src/pages, src/services, src/contexts, …) + Playwright e2e
-│   └── wiki/            # Plain Astro wiki site (astro.config.mjs, src/content) — content via CMS
+│   └── wiki/            # Plain Astro 7 wiki site (astro.config.mjs, layouts, pages, services, styles) — content via CMS
 ├── astronex/            # GTK3 desktop app "Astro-Nex" — shares chart core with the API
 │   ├── nex.py           # Desktop application bootstrap (GTK main window / console)
 │   ├── boss.py          # Component manager for the desktop UI
@@ -213,8 +213,8 @@ Services defined in `docker/docker-compose.yml` on a private bridge network
 | `db` | postgres:16-alpine | `<NETWORK_IP_PREFIX>.10` | Primary datastore; host port 5433 → container 5432 |
 | `redis` | redis:7-alpine | `…​.11` | Token blacklist, AI response cache, rate-limit state |
 | `api` | astronex-api:dev | `…​.12` | Uvicorn on 8000 (4 workers; `--reload` when `DEBUG=true`) |
-| `frontend` | node:20-alpine | `…​.13` | Vite dev server or built preview on 5173 |
-| `wiki-builder` | node:20-alpine | `…​.14` | HTTP build server on 9000 (`POST /build` → `npm run build` in `app/wiki`) |
+| `frontend` | node:24-alpine | `…​.13` | Vite dev server or built preview on 5173 |
+| `wiki-builder` | node:24-alpine | `…​.14` | HTTP build server on 9000 (`POST /build` → `npm run build` in `app/wiki`) |
 | `nginx` | astronex-nginx:letsencrypt | `…​.15` | TLS termination, rate limiting, reverse proxy (host ports 80/443) |
 
 <!-- VERIFY: deployment-time values are not verifiable from the repository alone — production: the Let's Encrypt domains, NGINX_SERVER_NAME and the certificate paths, the latter derived from PRIMARY_DOMAIN by docker/nginx-entrypoint.sh (/etc/letsencrypt/live/$PRIMARY_DOMAIN/fullchain.pem + privkey.pem) after LETSENCRYPT_DOMAINS is rendered; development only: DEV_SSL_CERT_PATH / DEV_SSL_KEY_PATH for the mkcert certificates used in the DEBUG=true branch -->

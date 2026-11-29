@@ -97,6 +97,12 @@ class UserProfile(Base):
     residence_timezone = Column(Text)
     isadmin = Column(Boolean, default=False)
     is_poweruser = Column(Boolean, nullable=False, default=False, server_default=text('false'))
+    # Erzwungener Passwortwechsel (Phase 54.2, D-10/PR-02): derselbe Default wie
+    # is_poweruser, damit SQLite- und Postgres-Tests denselben Wert sehen und
+    # Bestandskonten nach der Migration automatisch nicht gesperrt sind.
+    must_change_password = Column(Boolean, nullable=False, default=False, server_default=text('false'))
+    # Gesetzt nur beim erzwungenen Wechsel; Access-Tokens mit iat davor werden abgelehnt.
+    password_changed_at = Column(DateTime(timezone=True), nullable=True)
 
     user = relationship(
         'User',

@@ -3,7 +3,7 @@ from typing import Optional
 import logging
 import secrets
 
-from jose import jwt
+import jwt
 from sqlalchemy import desc, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
@@ -235,29 +235,6 @@ def authenticate_user(username: str, password: str) -> Optional[dict]:
     return {"id": uid, "username": uname}
 
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
-    """Create a JWT access token.
-
-    Args:
-        data: Dict of claims to encode in the token.
-        expires_delta: Optional expiration timedelta. Defaults to config setting.
-
-    Returns:
-        Encoded JWT string.
-    """
-    to_encode = data.copy()
-    if expires_delta:
-        expire = datetime.now(timezone.utc) + expires_delta
-    else:
-        expire = datetime.now(timezone.utc) + timedelta(minutes=app_config.ACCESS_TOKEN_EXPIRE_MINUTES)
-    # Add unique token ID for blacklist tracking (AUTH-03)
-    if "jti" not in to_encode:
-        to_encode["jti"] = secrets.token_urlsafe(16)
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, app_config.SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
-
-
 def create_refresh_token(user_id: int, days: int = 7) -> str:
     """Create a refresh token for a user.
 
@@ -332,22 +309,36 @@ def revoke_user_refresh_tokens(user_id: int):
 
 
 def get_user_by_id(user_id: int) -> Optional[dict]:
-    """Get user by ID.
+    """Get user by ID including the password-change timestamp.
+
+    ``password_changed_at`` comes from the same query (outer join on ``user_profiles``),
+    so the ``iat`` check in ``_get_user_from_token`` costs no second database round trip.
 
     Args:
         user_id: The user ID to look up.
 
     Returns:
-        Dict with id and username, or None if not found.
+        Dict with id, username and password_changed_at (None if unset), or None if not
+        found.
     """
     session = get_session()
     try:
-        row = session.query(User).filter(User.id == user_id).first()
+        row = (
+            session.query(User, UserProfile.password_changed_at)
+            .outerjoin(UserProfile, UserProfile.user_id == User.id)
+            .filter(User.id == user_id)
+            .first()
+        )
     finally:
         session.close()
     if not row:
         return None
-    return {"id": row.id, "username": row.username}
+    user, password_changed_at = row
+    return {
+        "id": user.id,
+        "username": user.username,
+        "password_changed_at": password_changed_at,
+    }
 
 
 def is_poweruser(user_id: int) -> bool:
@@ -363,6 +354,30 @@ def is_poweruser(user_id: int) -> bool:
     try:
         prof = session.query(UserProfile).filter(UserProfile.user_id == user_id).first()
         return bool(getattr(prof, 'is_poweruser', False))
+    finally:
+        session.close()
+
+
+def is_password_change_required(user_id: int) -> bool:
+    """Check whether the account is locked until its initial password is replaced.
+
+    Die Spalte ``user_profiles.must_change_password`` ist die einzige Autoritaet
+    (Phase 54.2, D-11/D-13): kein Cache und kein JWT-Claim, damit die Sperre im
+    selben Moment faellt, in dem ``change_password`` sie loescht.
+
+    Args:
+        user_id: The user ID to check.
+
+    Returns:
+        True if the account must change its password, False if there is no profile
+        or the flag is unset.
+    """
+    session = get_session()
+    try:
+        prof = session.query(UserProfile).filter(UserProfile.user_id == user_id).first()
+        if prof is None:
+            return False
+        return bool(getattr(prof, 'must_change_password', False))
     finally:
         session.close()
 
@@ -640,6 +655,13 @@ def admin_delete_user(user_id: int) -> bool:
 def admin_set_password(user_id: int, new_password: str) -> bool:
     """Set a new password for a user (admin function).
 
+    An admin reset is a revocation measure (WR-03), so it takes the same path as the
+    forced change: ``password_changed_at`` is set in the same commit (every access token
+    issued before it is rejected) and all refresh tokens are revoked afterwards. Without
+    that the session the reset is meant to end kept working for up to
+    ``ACCESS_TOKEN_EXPIRE_MINUTES`` and could mint new tokens via ``/auth/refresh`` for
+    seven days.
+
     Args:
         user_id: The user ID to set password for.
         new_password: New plain text password.
@@ -648,20 +670,36 @@ def admin_set_password(user_id: int, new_password: str) -> bool:
         True if password set successfully, False if user not found.
     """
     session = get_session()
+    ok = False
     try:
         row = session.query(User).filter(User.id == user_id).first()
         if not row:
             return False
         row.password_hash = get_password_hash(new_password)
         session.add(row)
+        profile = session.query(UserProfile).filter(UserProfile.user_id == user_id).first()
+        if profile is not None:
+            # ``iat`` carries whole seconds; truncate so a login in the same second is
+            # not older than the timestamp (same rule as the forced change).
+            profile.password_changed_at = datetime.now(timezone.utc).replace(microsecond=0)
+            session.add(profile)
         session.commit()
-        return True
+        ok = True
     finally:
         session.close()
+    if ok:
+        # After the commit, so a failing revoke cannot undo the password change.
+        revoke_user_refresh_tokens(user_id)
+    return ok
 
 
-def change_password(user_id: int, old_password: str, new_password: str) -> bool:
+def change_password(user_id: int, old_password: str, new_password: str) -> tuple[bool, bool]:
     """Change a user's password with old password verification.
+
+    Ein erzwungener Wechsel (``must_change_password`` war gesetzt) loescht das Kennzeichen
+    und setzt ``password_changed_at`` im **selben** Commit. Der Zeitstempel entwertet
+    jeden vorher ausgestellten Access-Token (PR-02); der Aufrufer widerruft danach alle
+    Refresh-Tokens und stellt der eigenen Sitzung ein frisches Paar aus (D-13).
 
     Args:
         user_id: The user ID.
@@ -669,22 +707,32 @@ def change_password(user_id: int, old_password: str, new_password: str) -> bool:
         new_password: New password to set.
 
     Returns:
-        True if password changed successfully, False if verification fails or user not found.
+        Tuple ``(ok, was_required)``: ``ok`` is False if verification fails or the user
+        is missing; ``was_required`` tells the caller whether the lock was active and the
+        session therefore needs a fresh token pair.
     """
     session = get_session()
-    row = session.query(User).filter(User.id == user_id).first()
-    if not row:
+    try:
+        row = session.query(User).filter(User.id == user_id).first()
+        if not row:
+            return False, False
+        if not verify_password(old_password, row.password_hash):
+            return False, False
+        profile = session.query(UserProfile).filter(UserProfile.user_id == user_id).first()
+        was_required = bool(getattr(profile, 'must_change_password', False)) if profile else False
+        row.password_hash = get_password_hash(new_password)
+        session.add(row)
+        if profile is not None:
+            profile.must_change_password = False
+            if was_required:
+                # ``iat`` carries whole seconds; truncate so the fresh pair issued in the
+                # same answer is never older than the timestamp (one-second tolerance).
+                profile.password_changed_at = datetime.now(timezone.utc).replace(microsecond=0)
+            session.add(profile)
+        session.commit()
+        return True, was_required
+    finally:
         session.close()
-        return False
-    phash = row.password_hash
-    if not verify_password(old_password, phash):
-        session.close()
-        return False
-    row.password_hash = get_password_hash(new_password)
-    session.add(row)
-    session.commit()
-    session.close()
-    return True
 
 
 def get_profile(user_id: int) -> Optional[dict]:
@@ -696,7 +744,7 @@ def get_profile(user_id: int) -> Optional[dict]:
     Returns:
         Dict with profile fields or None if profile doesn't exist.
     """
-    keys = ["role_id","birth_year","birth_month","birth_day","birth_hour","birth_minute","birth_second","birth_latitude","birth_longitude","birth_place","birth_country","birth_region","birth_city","birth_timezone","residence_latitude","residence_longitude","residence_place","residence_country","residence_region","residence_city","residence_timezone","isadmin","is_poweruser"]
+    keys = ["role_id","birth_year","birth_month","birth_day","birth_hour","birth_minute","birth_second","birth_latitude","birth_longitude","birth_place","birth_country","birth_region","birth_city","birth_timezone","residence_latitude","residence_longitude","residence_place","residence_country","residence_region","residence_city","residence_timezone","isadmin","is_poweruser","must_change_password"]
     session = get_session()
     try:
         row = session.query(UserProfile).filter(UserProfile.user_id == user_id).first()
@@ -966,13 +1014,20 @@ async def authenticate_by_username(username: str, password: str) -> Optional[Use
         session.close()
 
 
-async def create_user_with_username(username: str, password: str, is_superuser: bool = False) -> User:
+async def create_user_with_username(
+    username: str,
+    password: str,
+    is_superuser: bool = False,
+    must_change_password: bool = False,
+) -> User:
     """Create a new user with username and password (async).
 
     Args:
         username: Desired username.
         password: Plain text password.
         is_superuser: Whether to grant admin/superuser status.
+        must_change_password: Whether the account is locked to the password-change page
+            until the initial password has been replaced (Phase 54.2, D-10).
 
     Returns:
         Created User object.
@@ -990,7 +1045,11 @@ async def create_user_with_username(username: str, password: str, is_superuser: 
         user = User(username=username.strip(), password_hash=hashed)
         session.add(user)
         session.flush()
-        profile = UserProfile(user_id=user.id, isadmin=bool(is_superuser))
+        profile = UserProfile(
+            user_id=user.id,
+            isadmin=bool(is_superuser),
+            must_change_password=bool(must_change_password),
+        )
         session.add(profile)
         session.commit()
         session.refresh(user)

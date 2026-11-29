@@ -58,8 +58,15 @@ _raw_trusted = app_config.get_env_setting('TRUSTED_PROXIES') or '172.28.0.15'
 TRUSTED_PROXIES: frozenset[str] = frozenset(ip.strip() for ip in _raw_trusted.split(',') if ip.strip())
 
 
+_PLACEHOLDER_PREFIXES = ('replace-with-your-turnstile', 'your-turnstile-secret-key')
+
+
 def _is_placeholder_secret(value: str) -> bool:
     """Check if a secret value is a placeholder/invalid.
+
+    The prefixes pin the values the repository actually ships: ``.env.example`` carries
+    ``your-turnstile-secret-key-here`` (WR-08). Without the second prefix that literal
+    string passed the startup check and was sent to Cloudflare as the secret.
 
     Args:
         value: Secret string to check.
@@ -68,7 +75,11 @@ def _is_placeholder_secret(value: str) -> bool:
         True if placeholder, False otherwise.
     """
     normalized = (value or '').strip().lower()
-    return not normalized or normalized.startswith('replace-with-your-turnstile') or normalized in {'changeme', 'your-turnstile-secret-key'}
+    return (
+        not normalized
+        or normalized.startswith(_PLACEHOLDER_PREFIXES)
+        or normalized in {'changeme', 'change_me'}
+    )
 
 
 @dataclass

@@ -19,8 +19,9 @@ Rotation procedures for these values and what a rotation invalidates are documen
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `DEBUG` | Optional | `false` | Boolean (`1`/`true`/`yes`/`on`). In dev mode relaxes `SECRET_KEY` validation, accepts placeholder Turnstile keys, runs the Vite dev server (Docker) and uses local mkcert HTTPS certificates (Nginx). |
+| `DEBUG` | Optional | `false` | Boolean (`1`/`true`/`yes`/`on`). In dev mode relaxes `SECRET_KEY` validation, accepts placeholder Turnstile keys, runs the Vite dev server (Docker) and uses local mkcert HTTPS certificates (Nginx). On the first run that creates `.env`, `docker/build.sh` asks once at a terminal (Enter/unknown = `true`, `n`/`nein`/`no` = `false`); `--production`/`--debug=false` skip the question for unattended runs, and without a TTY the default is `true`. |
 | `SECRET_KEY` | **Required** | — | JWT signing secret, minimum 32 characters. Startup fails with `ValueError` if missing or too short and `DEBUG` is not `true`. Generate with `python -c "import secrets; print(secrets.token_hex(32))"`. |
+| `ADMIN_PASSWORD` | **Required for the initial setup** | — | Initial password of the bootstrap account `admin`; used only on a fresh database. `docker/build.sh` generates it and prints it exactly once. After the first password change the stored value is stale. If the key is missing from an existing `.env`, the admin stays absent and `/health` reports `degraded` (see [SECRETS.md](SECRETS.md)). |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Optional | `60` | JWT access-token lifetime in minutes (used by `app/config.py`, `app/services/auth.py`, `app/services/fastapi_users.py`). |
 | `AUTH_COOKIE_SECURE` | Optional | `1` | `Secure` flag on the auth cookies (`app/routers/auth.py:49`; `1`/`true`/`yes`/`on` enables it). Any other value drops the flag. With the flag set the cookies only travel over HTTPS, so a login on a real host over plain HTTP fails; Chromium tolerates it on `http://localhost` (trustworthy origin), Safari does not. Documented in [API.md](API.md) as well. |
 | `LOG_LEVEL` | Optional | `INFO` | Log level for the `app`, `uvicorn` and `uvicorn.access` loggers (`app/main.py`). `DEBUG` additionally logs per-request timing lines to stdout. |
@@ -37,7 +38,7 @@ Rotation procedures for these values and what a rotation invalidates are documen
 | `MISTRAL_API_KEY` | Optional | — | Mistral API key, required when `CHAT_PROVIDER=mistral` (`app/services/providers/mistral_client.py`). |
 | `CHAT_PROVIDER` | Optional | `perplexity` | AI provider selection: `perplexity` or `mistral`. Resolution order: DB `app_settings.chat_provider` row → `CHAT_PROVIDER` env var → `perplexity`. Unknown values log a warning and fall back to `perplexity`. |
 | `DISABLE_AI` | Optional | `false` | Boolean. When true, AI providers yield a German placeholder text instead of calling external APIs (used by E2E tests). |
-| `BYPASS_CAPTCHA` | Optional | `false` | Boolean. Skips Turnstile captcha validation — intended for Playwright tests only. |
+| `BYPASS_CAPTCHA` | Optional | `false` | Boolean. Skips Turnstile captcha validation — intended for Playwright tests only. In a freshly generated `.env`, `DEBUG=true` sets it to `true`; `DEBUG=false` leaves it `false` and then makes real Turnstile keys blocking (without them neither login nor registration is possible). |
 | `MISTRAL_CACHE_TTL` | Optional | `604800` | Mistral response cache TTL in seconds (`7 * 24 * 3600` in code). |
 | `MISTRAL_CACHE_MAXSIZE` | Optional | `256` | Max entries in the Mistral local LRU cache. |
 | `PERPLEXITY_CACHE_BACKEND` | Optional | `local` | Cache backend for provider responses: `local` (in-process LRU) or `redis` (requires `REDIS_URL`). Redis failures degrade to the local fallback. |
@@ -47,6 +48,7 @@ Rotation procedures for these values and what a rotation invalidates are documen
 | `REDIS_URL` | Optional | — | Redis connection URL, e.g. `redis://redis:6379/0`. Used for the `redis` cache backend, the auth rate-limit store and the JWT blacklist. Three modes (Phase 49): (1) empty or unset = local mode — rate limits, lockout and blacklist live inside the process and no `503` is produced (dev, tests, single process); (2) set and reachable = Redis carries the counters, the blacklist and the lockout; (3) set but **not** reachable = the auth paths fail closed with `503` + `Retry-After`, while the daily AI budget degrades fail-open with one log line per call. The value is read at **import** time, so a change needs a container restart. Store keys: rate-limit counters use the form `{scope}:{subject}:{date}`, e.g. `login:ip:1.2.3.4:20261119`; the failed-login lockout uses its own pair `auth:fail:{username}` / `auth:lock:{username}`. |
 | `TURNSTILE_SECRET_KEY` | Optional (see note) | — | Cloudflare Turnstile server secret. Placeholder values raise `ValueError` at startup unless `DEBUG=true`. |
 | `VITE_TURNSTILE_SITE_KEY` | Optional | — | Turnstile site key passed to the Vite frontend (`import.meta.env.VITE_TURNSTILE_SITE_KEY` in `InvisibleTurnstile.jsx`). |
+| `VITE_LOCALE` | Optional | `de` | Flatpickr locale for all four date pickers: `de` (Monday, German month/weekday names), `en` (Sunday, English names), `en-gb` (Monday, English names). Build-time value; missing, empty or unknown falls back to `de`. A change needs `docker/build.sh frontend --force-recreate`. Native `datetime-local`/`date` inputs are not affected. |
 | `TURNSTILE_VERIFY_URL` | Optional | `https://challenges.cloudflare.com/turnstile/v0/siteverify` | Turnstile server-side verification endpoint (`app/services/auth_security.py`). |
 | `LOGIN_RATE_LIMIT_ATTEMPTS` | Optional | `5` | Max login attempts per window per client IP. |
 | `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | Optional | `900` | Login rate-limit window in seconds. |
@@ -193,7 +195,7 @@ These are set inside `docker/docker-compose.yml` (mostly not meant to be edited 
 Plain `KEY=VALUE` lines; `#` starts a comment. Loaded by:
 - `app/config.py` — `dotenv_values()` with a manual parser fallback
 - `app/main.py` — `load_dotenv(env_path)`; startup **fails** with `RuntimeError` if `.env` is missing
-- Docker Compose — `env_file: ../.env`
+- Docker Compose — `env_file: ../.env` on the `api` service; `db`, `frontend` and `nginx` get explicit `environment` allowlists (no full secret set)
 - Vite (`app/frontend/vite.config.js`) — `envDir: '../..'`, so `import.meta.env.VITE_*` reads from the repo root
 
 ### `alembic.ini`
@@ -214,7 +216,7 @@ nginx `location /api/` and the backend stays prefix-less.
 
 ### `app/wiki/astro.config.mjs`
 
-The Astro wiki is configured for static output only:
+The Astro 7 wiki is configured for static output only:
 
 ```js
 export default defineConfig({
@@ -224,7 +226,7 @@ export default defineConfig({
 
 No runtime server is configured; the wiki is built to `dist/` and served by Nginx under
 `/astro-wiki/`. The `wiki-builder` container runs `docker/wiki-build-server.js`, which listens on
-port `9000` and rebuilds on `POST /build` (`npm install --legacy-peer-deps` + `npm run build`).
+port `9000` and rebuilds on `POST /build` (`npm ci` + `npm run build`).
 
 ## Required vs optional settings
 
@@ -287,15 +289,17 @@ through variables in the single `.env` file:
 
 ### Docker Compose
 
-All services read `../.env` via `env_file`; Compose interpolation (`${VAR}`) resolves against the
+The `api` service reads `../.env` via `env_file`; `db`, `frontend` and `nginx` receive only an
+explicit `environment` allowlist of the values they actually read (so no service except `api` gets the
+complete secret set). Compose interpolation (`${VAR}`) resolves against the
 same file. The stack (`docker/docker-compose.yml`, project name `astronex`) consists of:
 
 - `db` — `postgres:16-alpine`, static IP `<NETWORK_IP_PREFIX>.10` (default `172.28.0.10`), host port `5433`
 - `redis` — `redis:7-alpine`, static IP `…​.11`, append-only persistence
 - `api` — built from `docker/api.Dockerfile`, static IP `…​.12`, health check against
   `http://localhost:8000/health`, runs `scripts/docker_init_postgres.sh` before uvicorn
-- `frontend` — `node:20-alpine`, static IP `…​.13`, Vite dev or preview server on `5173`
-- `wiki-builder` — `node:20-alpine`, static IP `…​.14`, build server on port `9000`
+- `frontend` — `node:24-alpine`, static IP `…​.13`, Vite dev or preview server on `5173`
+- `wiki-builder` — `node:24-alpine`, static IP `…​.14`, build server on port `9000`
 - `nginx` — built from `docker/nginx.Dockerfile` (`alpine:3.24` + certbot + curl),
   static IP `…​.15`, exposes ports `80` and `443`
 
