@@ -4,7 +4,8 @@
  * @description Jede Seite wird hier genau einmal beschrieben: `path` (veröffentlichter Vertrag),
  *              `load()` (stabile Modul-Funktion, damit der Prefetch sie erreicht),
  *              `meta` (Titel/Description für SEO, byte-gleich aus dem früheren `PAGE_META`),
- *              `access` ('public' | 'auth' | 'profile' | 'admin') und `shell` ('panel' | 'wide').
+ *              `access` ('public' | 'auth' | 'profile' | 'admin' | 'password') und
+ *              `shell` ('panel' | 'wide').
  *              `access` ist verbindlich: `routes.jsx` leitet die Guard-Stufe daraus ab und bricht
  *              ab, wenn eine Seite ohne passenden Guard eingehängt wird.
  *
@@ -118,6 +119,16 @@ export const pages = {
     meta: { title: 'Profil', description: 'Deine Profileinstellungen auf Astro-Magister.' },
     access: 'auth',
     shell: 'wide',
+  },
+  // Erzwungene Passwortänderung (D-12): eigene, hüllenlose Seite. `access: 'password'` ist die
+  // Sperr-Stufe; `shell: 'panel'` steht nur, weil die Tabellenform einen Wert verlangt — die
+  // Route hängt bewusst außerhalb der AppShell, deshalb wirkt der Wert nicht.
+  passwordChange: {
+    path: '/passwort-aendern',
+    load: () => import('../pages/PasswordChange'),
+    meta: { title: 'Passwort ändern', description: 'Ändere das Initialpasswort deines Admin-Kontos, bevor du Astro-Magister weiter benutzt.' },
+    access: 'password',
+    shell: 'panel',
   },
   admin: {
     path: '/admin/:tab?',

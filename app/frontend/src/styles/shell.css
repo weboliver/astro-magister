@@ -5,6 +5,7 @@
    bzw. der Wiki-`global.css`. Einzige Ausnahme ist die Landmark-Regel für `<main>`, weil
    App und Wiki dasselbe Sprungziel fokussieren. */
 
+.app-shell{display:flex;flex-direction:column;box-sizing:border-box;padding:8px;min-height:100vh;min-height:100dvh}
 .app-nav-wrap{padding:0;background:linear-gradient(180deg,var(--admin-panel) 0%,var(--admin-panel) 45%,transparent 100%);max-width:1350px;margin:0 auto}
 .app-nav{background:var(--admin-accent);color:#fff;border-radius:24px;padding:14px 16px;box-shadow:var(--admin-shadow)}
 /* Eine Höhe für alle: `height` + `border-box` macht die Box unabhängig von Schrift-Metrik und
@@ -21,11 +22,11 @@
 /* NavLink rendert <a>: ohne Reset unterstreicht der Browser die Menüleiste (Pitfall 11). */
 a.app-nav-link{text-decoration:none}
 /* Programm-Fokus auf den Hauptbereich (D-11) soll keinen sichtbaren Fokusring zeigen. */
-main[tabindex="-1"]:focus:not(:focus-visible){outline:none}
+main[tabindex="-1"]:focus{outline:none}
 .app-nav-menu-button{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;height:44px;min-height:44px;padding:0 14px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.08);color:#fff;border-radius:14px;cursor:pointer;font-size:16px;line-height:1}
 .app-nav-menu-button:hover,.app-nav-menu-button:focus-visible{background:rgba(255,255,255,.16);outline:2px solid #fff;outline-offset:2px}
 
-.app-content-stage{padding:0;padding-top:16px;min-height:calc(100vh - 60px)}
+.app-content-stage{padding:0;padding-top:16px;flex:1 0 auto}
 .app-page-shell{width:100%;max-width:1350px;margin:0 auto;padding:0;box-sizing:border-box}
 /* Panel-Fläche halb zur Zeichen-Palette, halb Weiß (50 % heller): `color-mix` liest `--admin-panel` zur
    Laufzeit, damit jede Personen-/Zeichenfarbe automatisch mitwandert (D-08) und App wie statisches
@@ -114,7 +115,7 @@ main[tabindex="-1"]:focus:not(:focus-visible){outline:none}
 .app-skip-link:focus{position:fixed;top:8px;left:8px;z-index:1100;width:auto;height:auto;clip-path:none;padding:8px 16px;min-height:44px;border-radius:999px;background:var(--admin-panel-strong);color:var(--admin-ink);font-size:16px;font-weight:600;text-decoration:none;outline:2px solid var(--admin-accent);outline-offset:2px}
 /* Footer als eigenes `contentinfo`-Landmark (D-17): außerhalb von <main>, zwei Gruppen,
    Copyright-Zeile. Die Trennlinie ersetzt die frühere zentrierte Link-Reihe. */
-.app-footer{max-width:1350px;margin:48px auto 0;padding:24px 24px 32px;box-sizing:border-box;border-top:1px solid var(--admin-line)}
+.app-footer{max-width:1350px;margin:48px auto 0;width:100%;padding:24px 24px 32px;box-sizing:border-box;border-top:1px solid var(--admin-line)}
 .app-footer-groups{display:flex;flex-wrap:wrap;gap:48px}
 .app-footer-group{display:flex;flex-direction:column}
 .app-footer-heading{margin:0 0 8px;font-size:14px;font-weight:600;line-height:1.4;color:var(--admin-ink)}

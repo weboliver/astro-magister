@@ -41,7 +41,7 @@ def get_env_settings(exclude_keys: Optional[set] = None) -> dict:
     exclude = exclude_keys or set()
     raw = _read_env_file()
     if DEBUG:
-        sensitive_keys = {'SECRET_KEY', 'API_KEY', 'MISTRAL_API_KEY', 'DB_PASSWORD', 'TURNSTILE_SECRET_KEY', 'TURNSTILE_VERIFY_URL'}
+        sensitive_keys = {'SECRET_KEY', 'API_KEY', 'MISTRAL_API_KEY', 'DB_PASSWORD', 'ADMIN_PASSWORD', 'TURNSTILE_SECRET_KEY', 'TURNSTILE_VERIFY_URL'}
         redacted = {k: '***REDACTED***' if k in sensitive_keys else v for k, v in raw.items()}
         logger.debug(f"Env settings loaded: {redacted}")
     settings = {}
@@ -78,16 +78,90 @@ def _parse_bool(value: Optional[str], default: bool) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+MIN_SECRET_KEY_LENGTH = 32
+# Shipped verbatim in .env.example (D-01). It must not start production; it is rejected with
+# its own message before the length check runs.
+PLACEHOLDER_SECRET_KEY = "CHANGE_ME"
+# Placeholder of older .env.example copies: long enough for the length check, so an existing
+# .env copied from it must still be caught.
+LEGACY_PLACEHOLDER_SECRET_KEY = "replace-this-with-a-secure-random-key"
+_PLACEHOLDER_SECRET_KEYS = frozenset(
+    key.lower() for key in (PLACEHOLDER_SECRET_KEY, LEGACY_PLACEHOLDER_SECRET_KEY)
+)
+_SECRET_KEY_GENERATE_HINT = (
+    'Generate one with: python -c "import secrets; print(secrets.token_hex(32))"'
+)
+
+
+def secret_key_problem(key: Optional[str]) -> Optional[str]:
+    """Say what is wrong with ``key``, or None when it is usable.
+
+    Only the length is reported - the value itself never appears in the message (T-54-10).
+    Placeholders (current and legacy .env.example) are rejected first, compared after
+    ``strip()`` and case-insensitively (D-01, D-10, T-54-11).
+
+    R-04: one normalized value is used for the placeholder comparison *and* for the
+    length check. Measuring ``len()`` on the raw value let a 30-character key with two
+    leading and trailing spaces pass the 32-character threshold.
+    """
+    normalized = (key or "").strip()
+    if normalized.lower() in _PLACEHOLDER_SECRET_KEYS:
+        return (
+            "SECRET_KEY is still the placeholder from .env.example. "
+            + _SECRET_KEY_GENERATE_HINT
+        )
+    length = len(normalized)
+    if length >= MIN_SECRET_KEY_LENGTH:
+        return None
+    return (
+        f"SECRET_KEY is missing or too short: at least {MIN_SECRET_KEY_LENGTH} "
+        f"characters required, got {length}. " + _SECRET_KEY_GENERATE_HINT
+    )
+
+
+def db_password_problem(
+    db_password: Optional[str],
+    database_url: Optional[str],
+) -> Optional[str]:
+    """Say what is wrong with the database credentials, or None when they are usable.
+
+    R-05: ``DB_PASSWORD=CHANGE_ME`` is the placeholder from ``.env.example`` and must
+    never start the process - the database port is published. A set ``DATABASE_URL``
+    without a placeholder wins (``scripts/test-db.sh`` and the container migration set
+    one without ``DB_PASSWORD``); a placeholder *inside* the URL is the effective
+    credential and is rejected just the same. The message names the variable and the
+    way out, never a value.
+    """
+    placeholder = (db_password or "").strip().lower() == PLACEHOLDER_SECRET_KEY.lower()
+    url_placeholder = "CHANGE_ME" in (database_url or "").upper()
+    if not (placeholder or url_placeholder):
+        return None
+    if (database_url or "").strip() and not url_placeholder:
+        return None
+    return (
+        "DB_PASSWORD is still the placeholder from .env.example. "
+        "docker/build.sh creates a .env on a fresh checkout; otherwise set DB_PASSWORD "
+        "yourself. The value is never printed."
+    )
+
+
 DEBUG = _parse_bool(get_env_setting("DEBUG"), False)
 SECRET_KEY = get_env_setting("SECRET_KEY")
 
-if not SECRET_KEY or len(SECRET_KEY) < 32:
+_secret_key_issue = secret_key_problem(SECRET_KEY)
+if _secret_key_issue:
     if not DEBUG:
-        raise ValueError(
-            "SECRET_KEY is missing or too short (minimum 32 characters). "
-            "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
-        )
-    logger.warning("SECRET_KEY is missing or too short — insecure, acceptable only in DEBUG mode")
+        raise ValueError(_secret_key_issue)
+    logger.warning("%s Insecure, acceptable only in DEBUG mode.", _secret_key_issue)
+
+# R-05 (user decision 2026-11-26): the DB placeholder aborts the start in every mode,
+# DEBUG included. A placeholder-free DATABASE_URL still wins (see db_password_problem).
+_db_password_issue = db_password_problem(
+    get_env_setting("DB_PASSWORD"),
+    get_env_setting("DATABASE_URL"),
+)
+if _db_password_issue:
+    raise ValueError(_db_password_issue)
 
 API_KEY = get_env_setting("API_KEY")
 EPHE_PATH = get_env_setting("EPHEMERIS_PATH")

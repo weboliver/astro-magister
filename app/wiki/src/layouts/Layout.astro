@@ -135,6 +135,7 @@ const jahr = new Date().getFullYear()
     </script>
   </head>
   <body>
+    <div class="app-shell">
     <a class="app-skip-link" href="#main">Zum Inhalt springen</a>
     <header class="app-header">
       <div class="app-nav-wrap">
@@ -331,6 +332,7 @@ const jahr = new Date().getFullYear()
       </div>
       <p class="app-footer-copy">© {jahr} Astro-Magister</p>
     </footer>
+    </div>
     <!-- Disclosure-Verhalten der Hülle als Vanilla-Skript: exklusiv, Escape mit Fokus-Rückgabe,
          Außenklick und Fokusverlust. Kein `role="menu"`, keine Pfeiltasten, kein Scroll-Lock. -->
     <script is:inline>

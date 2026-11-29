@@ -4,11 +4,37 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.yml"
 ENV_FILE="${SCRIPT_DIR}/../.env"
-PROJECT_NAME="astronex"
 
-if [[ ! -f "${ENV_FILE}" ]]; then
-  echo "Fehler: .env nicht gefunden: ${ENV_FILE}" >&2
-  exit 1
+# Projektname und die daraus abgeleiteten Docker-Objekte (Container-Namen, Netz,
+# Volumes). Default `astronex`; ASTRONEX_PROJECT_NAME wählt einen zweiten, vollständig
+# getrennten Stack — eine Wegwerf-Umgebung kann so neben dem Standard-Stack laufen.
+# shellcheck source=docker/compose-project.sh
+source "${SCRIPT_DIR}/compose-project.sh"
+astronex_project_env
+PROJECT_NAME="${ASTRONEX_PROJECT_NAME}"
+
+# Die vorkompilierte Swiss-Ephemeris-Erweiterung bereitstellen, bevor der Stack startet
+# (architekturrichtig: x86-64 -> `_pysw_ubuntu.so`, aarch64 -> `_pysw_arm.so`). Ohne die
+# Datei bricht die API schon beim Import ab. Eine vorhandene `_pysw.so` bleibt unberuehrt;
+# fehlt jede Variante, bleibt es bei einer Warnung (der Start scheitert dann sichtbar).
+# shellcheck source=docker/pysw-extension.sh
+source "${SCRIPT_DIR}/pysw-extension.sh"
+astronex_ensure_pysw_extension "${SCRIPT_DIR}/.." || true
+
+# Ersteinrichtung über die gemeinsame Lib (D-05): erzeugt eine fehlende .env aus
+# .env.example (Volume-Guard, atomar, Modus 600) und entfernt die Setup-Flags
+# (--production/--debug=…) aus den Argumenten, BEVOR Compose sie sieht (P-02).
+# shellcheck source=docker/env-setup.sh
+source "${SCRIPT_DIR}/env-setup.sh"
+ASTRONEX_SETUP_ARGS=("$@")
+astronex_env_setup_split_args
+set -- ${ASTRONEX_SETUP_ARGS[@]+"${ASTRONEX_SETUP_ARGS[@]}"}
+astronex_ensure_env_file "${ENV_FILE}" "${SCRIPT_DIR}/../.env.example"
+
+# Die Abschlussmeldung hängt am EXIT-Trap: genau einmal, auch wenn `up` scheitert,
+# und mit dem echten Exit-Code in der Meldung (P-01 — deshalb kein `exec` mehr).
+if [ "${ASTRONEX_ENV_CREATED:-0}" = "1" ]; then
+  trap 'rc=$?; ASTRONEX_ENV_SETUP_RC=$rc; astronex_env_setup_report; exit $rc' EXIT
 fi
 
 # shellcheck source=docker/compose-network-env.sh
@@ -19,12 +45,11 @@ astronex_network_env "${ENV_FILE}"
 # (ohne diese Parameter entstünde ein zweiter Container-Satz, siehe AGENTS.md).
 COMPOSE=(docker compose --project-name "${PROJECT_NAME}" --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}")
 
-# Image-Name aus dem nginx-Block von docker/docker-compose.yml. Die beiden
-# Zertifikats-Volumes heißen deshalb LITERAL `docker_letsencrypt_data` und
-# `docker_certbot_webroot`: sie tragen explizite `name:`-Keys im `volumes:`-Block
-# von docker/docker-compose.yml, sind also NICHT projektpräfigiert. (Bewusst ohne
-# Zeilennummer: die hat schon einmal auf den `networks:`-Block gezeigt, nachdem
-# die Compose-Datei Zeilen bekommen hat.)
+# Image-Name aus dem nginx-Block von docker/docker-compose.yml. Die Image-Tags sind
+# bewusst NICHT projektpräfigiert (Images sind Build-Output, kein Laufzeitzustand).
+# Die beiden Zertifikats-Volumes tragen dagegen explizite `name:`-Keys im
+# `volumes:`-Block von docker/docker-compose.yml; ihr Name folgt demselben Präfix wie
+# die übrigen Volumes (Standard `docker_*`, bei eigenem Projektnamen `<name>_*`).
 NGINX_IMAGE="astronex-nginx:letsencrypt"
 
 # Ownership der Named Volumes (D-03/D-04, Mechanik D-04a).
@@ -126,8 +151,12 @@ done
 
 # Nach dem Build, vor dem Start: nur dann ist das nginx-Image für die Reparatur da.
 if needs_volume_repair; then
-  repair_volume_owner docker_letsencrypt_data
-  repair_volume_owner docker_certbot_webroot
+  repair_volume_owner "${ASTRONEX_VOLUME_PREFIX}_letsencrypt_data"
+  repair_volume_owner "${ASTRONEX_VOLUME_PREFIX}_certbot_webroot"
 fi
 
-exec "${COMPOSE[@]}" up -d "$@"
+# Kein `exec`: nach dem Start läuft der EXIT-Trap und druckt die Abschlussmeldung
+# (P-01). Der Exit-Code von `up` wird gemerkt und durchgereicht.
+rc=0
+"${COMPOSE[@]}" up -d "$@" || rc=$?
+exit $rc

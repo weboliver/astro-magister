@@ -1085,16 +1085,42 @@ def trigger_astro_build():
         Build result data from wiki builder.
 
     Raises:
-        HTTPException: If build server unreachable or build fails.
+        HTTPException: 502 with the builder's error when the build fails, 504 when the
+            builder does not answer in time, 503 when it is unreachable.
     """
-    import urllib.request
     import json
+    import urllib.error
+    import urllib.request
     try:
         req = urllib.request.Request('http://wiki-builder:9000/build', method='POST')
-        with urllib.request.urlopen(req, timeout=130) as resp:
+        with urllib.request.urlopen(req, timeout=BUILD_REQUEST_TIMEOUT) as resp:
             data = json.loads(resp.read())
             return data
+    # HTTPError is a subclass of URLError: catch it first, otherwise a failed build
+    # (builder answers 500) is reported as "unreachable" and its error text is lost.
+    except urllib.error.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=_builder_error_detail(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail='Wiki build timed out') from exc
     except urllib.error.URLError as e:
         raise HTTPException(status_code=503, detail=f'Build server unreachable: {e}')
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+# Builder: up to 120 s `npm ci` + 120 s build (docker/wiki-build-server.js), plus margin;
+# stays below nginx's proxy_read_timeout of 300 s.
+BUILD_REQUEST_TIMEOUT = 260
+
+
+def _builder_error_detail(exc) -> str:
+    """Error text from the builder's JSON body, falling back to the HTTP status line."""
+    import json
+    try:
+        body = json.loads(exc.read() or b'{}')
+    except (ValueError, OSError):
+        body = {}
+    error = body.get('error') if isinstance(body, dict) else None
+    if isinstance(error, str) and error.strip():
+        return f'Wiki build failed: {error.strip()}'
+    return f'Wiki build failed: HTTP {exc.code}'

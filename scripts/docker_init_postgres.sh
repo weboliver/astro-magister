@@ -103,6 +103,49 @@ else:
     raise SystemExit(f"[init-postgres] database not reachable after {timeout}s: {last_error}")
 PY
 
+# Frisch-Erkennung VOR create_all (Phase 54.2, D-07/P-04a): create_all legt `users` an,
+# danach sieht jede Pruefung die Tabelle immer. Der Marker liegt als Datei auf dem tmpfs
+# des read_only-Containers; der Pfad kommt aus einer Quelle (ASTRONEX_FRESH_MARKER,
+# identischer Default in docker/docker-compose.yml). Kein Volume wird beruehrt.
+FRESH_MARKER="${ASTRONEX_FRESH_MARKER:-/tmp/astronex-db-fresh}"
+export ASTRONEX_FRESH_MARKER="$FRESH_MARKER"
+"$PYTHON_BIN" - <<'PY'
+import os
+
+from sqlalchemy import inspect
+
+from app.db.session import get_engine
+
+marker = os.environ["ASTRONEX_FRESH_MARKER"]
+inspector = inspect(get_engine())
+if inspector.has_table("users"):
+    # WR-09: the alembic block below uses the marker as the proof that this database was
+    # empty before create_all. A leftover marker from an earlier run must not survive —
+    # UNLESS that run died between create_all and the alembic stamp: then the tables exist
+    # without an ``alembic_version``, and keeping the marker lets the next run finish with
+    # ``stamp head`` instead of blocking as a "legacy installation" it is not.
+    if inspector.has_table("alembic_version"):
+        try:
+            os.unlink(marker)
+        except FileNotFoundError:
+            pass
+    print("[init-postgres] existing database -> no admin bootstrap")
+else:
+    with open(marker, "w", encoding="utf-8") as handle:
+        handle.write("fresh\n")
+    print(f"[init-postgres] fresh database -> marker {marker}")
+PY
+
+# Die Entscheidung des Blocks oben an den Alembic-Block weiterreichen (WR-09). Bewusst
+# eine eigene Variable statt des Marker-Pfads: der Auslese-Test in
+# tests/test_phase542_infra.py erwartet genau EINEN Heredoc, der
+# ASTRONEX_FRESH_MARKER nennt.
+FRESH_DATABASE=0
+if [[ -f "$FRESH_MARKER" ]]; then
+  FRESH_DATABASE=1
+fi
+export FRESH_DATABASE
+
 echo "[init-postgres] creating SQLAlchemy tables ..."
 "$PYTHON_BIN" - <<'PY'
 from app.db.session import Base, get_engine
@@ -115,6 +158,8 @@ PY
 
 echo "[init-postgres] running Alembic migrations ..."
 "$PYTHON_BIN" - <<'PY'
+import os
+
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import inspect
@@ -125,14 +170,28 @@ cfg = Config('/workspace/alembic.ini')
 inspector = inspect(get_engine())
 tables = set(inspector.get_table_names())
 has_alembic_version = 'alembic_version' in tables
-# create_all() above may already have created the full current schema (legacy path).
+# create_all() above may already have created the full current schema (fresh path).
 # In that case revision 0001 would fail with DuplicateTable, so the schema is marked
 # as up to date instead of being re-created by the historical revisions.
 schema_pre_created = not has_alembic_version and bool(tables)
+fresh_database = os.environ.get("FRESH_DATABASE") == "1"
 
-if schema_pre_created:
-    print("[init-postgres] schema was created by create_all -> alembic stamp head")
+if schema_pre_created and fresh_database:
+    print("[init-postgres] fresh database -> create_all matches the current schema; alembic stamp head")
     command.stamp(cfg, 'head')
+elif schema_pre_created:
+    # WR-09: tables without an alembic_version on a database that existed BEFORE
+    # create_all is a legacy installation managed without Alembic. `stamp head` would
+    # skip the open revisions (e.g. the two Phase-54.2 columns on user_profiles), and
+    # every profile query would then fail with UndefinedColumn. Guessing the right
+    # baseline is worse than stopping with an instruction.
+    raise SystemExit(
+        "[init-postgres] FEHLER: Die Datenbank enthaelt Tabellen, aber keine "
+        "alembic_version. Sie wurde ohne Alembic verwaltet; 'stamp head' wuerde die "
+        "offenen Revisionen ueberspringen (fehlende Spalten -> 500 auf geschuetzten "
+        "Endpunkten). Bitte einmalig den passenden Stand stempeln (z. B. "
+        "'alembic stamp 0001') und danach 'alembic upgrade head' ausfuehren."
+    )
 else:
     command.upgrade(cfg, 'head')
 print("[init-postgres] alembic ready")

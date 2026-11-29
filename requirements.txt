@@ -36,7 +36,7 @@ Pillow>=10.0.0
 
 # Authentication
 passlib[bcrypt]>=1.7.4
-python-jose[cryptography]>=3.3.0
+PyJWT>=2.15.1
 fastapi-users>=15.0.4
 fastapi-users-db-sqlalchemy>=7.0.0
 

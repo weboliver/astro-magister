@@ -14,7 +14,7 @@ For architecture and data flow see [ARCHITECTURE.md](ARCHITECTURE.md); for confi
 |-------------|---------|-------|
 | Python | 3.12+ | The repository venv is Python 3.12 (`version = 3.12.3` in `.venv/pyvenv.cfg`); the Docker image is `ubuntu:24.04` (Python 3.12.3) |
 | GTK 3 / GObject Introspection | — | System packages, **not** pip-installable (see below) |
-| Node.js + npm | Node 20+ (LTS) | The frontend container uses `node:20-alpine` |
+| Node.js + npm | Node 24+ (LTS) | The frontend container uses `node:24-alpine` |
 | Docker + Docker Compose | — | Only needed for PostgreSQL/Redis (see [docker/docker-compose.yml](../docker/docker-compose.yml)) |
 | Build toolchain | — | `gcc`, `make`, `swig`, `pkg-config` for building the Swiss Ephemeris extension |
 | git | — | To clone the repository |
@@ -60,21 +60,32 @@ pip install -r requirements.txt
 
 ### 4. Create the `.env` file
 
-`app/main.py` refuses to start without a `.env` file at the repository root. Copy the example and
-adjust at least `SECRET_KEY` (minimum 32 characters) if you run with `DEBUG=false`:
+`app/main.py` refuses to start without a `.env` file at the repository root.
 
-```bash
-cp .env.example .env
-# SECRET_KEY: generate one with:
-#   python -c "import secrets; print(secrets.token_hex(32))"
-```
+The Docker entry scripts (`docker/build.sh`, `docker/start.sh`, `docker/update.sh`) create a missing
+`.env` from `.env.example` on their first run: atomically, with mode `600`, and with freshly generated
+values for `SECRET_KEY`, `DB_PASSWORD` and the bootstrap admin's `ADMIN_PASSWORD`. The initial admin
+password is printed exactly once. An existing `.env` is never modified.
+
+For a native run without Docker, copy `.env.example` to `.env` by hand and adjust at least `SECRET_KEY`
+(minimum 32 characters) if you run with `DEBUG=false`; that manual copy keeps the placeholders.
+
+The owner of the repository must be UID 1000 (`id -u`) — the API reads the mode-`600` `.env` through
+the bind mount as UID 1000. The first run goes through `docker/build.sh`; only that script repairs the
+ownership of the two certificate volumes.
 
 See [CONFIGURATION.md](CONFIGURATION.md) for the full variable reference.
 
-### 5. Build the Swiss Ephemeris extension
+### 5. The Swiss Ephemeris extension
 
-The extension is precompiled for x86-64 and Raspberry Pi 5 (`_pysw.so`, `pysw.py` at the repository
-root), so this step is only required if those binaries are missing or do not match your architecture:
+The extension ships precompiled for x86-64 (`_pysw_ubuntu.so`) and aarch64/Raspberry Pi 5
+(`_pysw_arm.so`). `_pysw.so` at the repository root is gitignored and therefore **absent in a fresh
+clone**; without it the API fails at import. `docker/build.sh` (as well as `docker/start.sh` and
+`docker/update.sh`) therefore provide it automatically from the matching variant before the stack
+starts — `_pysw_ubuntu.so` on x86-64, `_pysw_arm.so` on aarch64 — and never overwrite an existing
+`_pysw.so`.
+
+Only build it yourself if no shipped variant matches your machine:
 
 ```bash
 cd ext/ext64 && make && cp _pysw.so ../.. && cp pysw.py ../.. && cd ../..
@@ -184,9 +195,13 @@ the frontend.
    Turnstile captcha validation is only disabled by `BYPASS_CAPTCHA=true`; a placeholder
    `TURNSTILE_SECRET_KEY` (with or without `DEBUG=true`) does not bypass verification, so registration
    is rejected with a 400 captcha error.
-2. **Make the user an admin** (optional, e.g. for `admin`) — the desktop app's `~/.astronex/users.db`
-   and the Postgres `users` table share the auth model; promote a user inside the `astronex-db`
-   container:
+2. **Admin account** — on a fresh database the first stack start creates the account `admin`
+   automatically. Its initial password is the value of `ADMIN_PASSWORD` in the `.env`, which
+   `docker/build.sh` prints exactly once; the first login forces a password change. The desktop app's
+   `~/.astronex/users.db` and the Postgres `users` table share the auth model. If a **normal**
+   (non-admin) account named `admin` already exists — possible on a database pre-filled with
+   `SEED_USERS=1` — it is not promoted and no admin is created (D-08). In that one case, promote it
+   manually inside the `astronex-db` container:
    ```bash
    docker exec -it astronex-db sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "
    INSERT INTO user_profiles (user_id, isadmin)
@@ -209,7 +224,8 @@ The test suite lives in the private repository this tree is mirrored from; this 
 
 | Issue | Cause | Fix |
 |-------|-------|-----|
-| `RuntimeError: Missing .env file at ...` | No `.env` at the repository root | `cp .env.example .env` before starting the API |
+| `RuntimeError: Missing .env file at ...` | No `.env` at the repository root | Run `docker/build.sh` once — it creates the `.env` from `.env.example` with generated secrets (a hand copy keeps the placeholders) |
+| `DB_PASSWORD is still the placeholder from .env.example` | The API refuses to start while `DB_PASSWORD` is `CHANGE_ME`, independent of `DEBUG` | Run `docker/build.sh` or set the value yourself; the message names only the variable, never a value |
 | `ValueError: SECRET_KEY is missing or too short` | Placeholder/absent `SECRET_KEY` with `DEBUG=false` | Generate a 32+ char key (`python -c "import secrets; print(secrets.token_hex(32))"`) or set `DEBUG=true` |
 | `ModuleNotFoundError: gi` / `Gtk` import failures | venv created without system site packages | Recreate with `python3 -m venv --system-site-packages .venv` and (re)install `python3-gi python3-gi-cairo` |
 | `_pysw.so` build failure | Missing `gcc`/`swig`/`pkg-config`/Python headers | Install `build-essential swig pkg-config python3-dev`, then rebuild with `make` in `ext/ext64` |

@@ -13,7 +13,6 @@ click==8.5.1
 configobj==5.0.9
 cryptography==50.0.2
 dnspython==2.9.2
-ecdsa==0.19.2
 email-validator==2.3.0
 eval-type-backport==0.4.0
 executing==2.3.0
@@ -52,7 +51,6 @@ psycopg2-binary==2.9.13
 ptyprocess==0.7.0
 pure-eval==0.2.4
 pwdlib==0.3.0
-pyasn1==0.6.5
 pycparser==3.12
 pydantic==2.14.3
 pydantic-core==2.50.4
@@ -60,13 +58,10 @@ pygments==2.21.0
 pyjwt==2.15.1
 python-dateutil==4.0.0
 python-dotenv==1.2.4
-python-jose==3.5.0
 python-multipart==0.0.33
 pytz==2026.6
 pyyaml==6.0.3
 redis==8.1.0
-rsa==4.9.1
-six==1.17.0
 sqlalchemy==2.0.57
 stack-data==0.6.3
 starlette==1.10.0

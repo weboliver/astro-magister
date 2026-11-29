@@ -20,7 +20,11 @@ repo_root = Path(__file__).resolve().parent.parent
 env_path = repo_root / ".env"
 env_example = repo_root / ".env.example"
 if not env_path.exists():
-    raise RuntimeError(f"Missing .env file at {env_path}. Copy {env_example} and populate it before starting.")
+    raise RuntimeError(
+        f"Missing .env file at {env_path}. Run docker/build.sh once — it creates the .env "
+        f"with generated secrets. A hand copy of {env_example} keeps the CHANGE_ME "
+        "placeholders and fails the startup check."
+    )
 if load_dotenv:
     load_dotenv(env_path)
 
@@ -50,7 +54,7 @@ from app.routers.seo import router as seo_router
 from app.routers.covers import router as covers_router
 from app.routers.interpretations import router as interpretations_router
 from app.services.performance import PerformanceMonitor
-from app.services.db_init import init_users_db
+from app.services.db_init import BOOTSTRAP_FAILED, bootstrap_report_path, init_users_db
 
 
 def _configure_logging() -> logging.Logger:
@@ -84,8 +88,10 @@ async def lifespan(app: FastAPI):
     # initialize Swiss Ephemeris path and SQLAlchemy schema at startup
     app_config.init_swisseph_path()
     try:
-        init_users_db()
+        app.state.db_init_report = await init_users_db()
     except Exception as e:
+        # WR-05: /health is public; expose the stable code only, details go to the log.
+        app.state.db_init_report = [BOOTSTRAP_FAILED]
         LOGGER.warning(f"Database initialization failed: {e}")
     # Refresh glyph cache with DB accent colors
     try:
@@ -201,7 +207,7 @@ def read_root():
         "description": "Ephemeris and astrological calculations"}
 
 @app.get("/health", tags=["system"])
-def health_check():
+def health_check(request: Request):
     font_ok = False
     try:
         from app.services.glyph_renderer import get_font_path
@@ -210,12 +216,35 @@ def health_check():
     except Exception:
         pass
 
+    # Bootstrap report (Phase 54.2, PR-03): app.state is per worker, so /health must also
+    # read the shared report file. The getattr keeps a TestClient without lifespan at
+    # "ok"; a missing or unreadable file simply contributes nothing.
+    report_lines: list[str] = []
+    state_report = getattr(request.app.state, "db_init_report", None) or []
+    for line in state_report:
+        text = str(line).strip()
+        if text and text not in report_lines:
+            report_lines.append(text)
+    try:
+        with open(bootstrap_report_path(), encoding="utf-8") as handle:
+            for raw_line in handle:
+                text = raw_line.strip()
+                if text and text not in report_lines:
+                    report_lines.append(text)
+    except OSError:
+        pass
+
+    warnings: list[str] = []
+    if not font_ok:
+        warnings.append("Astro-Nex.ttf font not accessible — glyph PNGs will not render")
+    warnings.extend(report_lines)
+
     response = {
-        "status": "ok" if font_ok else "degraded",
+        "status": "ok" if not warnings else "degraded",
         "timestamp": datetime.datetime.now().isoformat(),
     }
-    if not font_ok:
-        response["warnings"] = ["Astro-Nex.ttf font not accessible — glyph PNGs will not render"]
-    else:
+    if font_ok:
         response["font_accessible"] = True
+    if warnings:
+        response["warnings"] = warnings
     return response

@@ -7,6 +7,43 @@ Format: [Keep a Changelog](https://keepachangelog.com/de/1.0.0/); die interne Me
 dokumentiert ältere Versionen. Ab `1.1` folgt die Nummerierung den öffentlichen Releases; `v3.1`
 und `v3.2` darunter tragen noch die interne Meilenstein-Nummer.
 
+## [1.2] — 2026-11-29
+
+Diese Fassung stellt die Laufzeitbasis von Web-Anwendung und Wiki auf die aktuelle Node-Linie und
+hebt das eingebaute Wiki auf Astro 7. Das Audit-Gate prüft jetzt beide JavaScript-Ökosysteme
+einschließlich der Entwicklungsabhängigkeiten. An der Bedienung ändert sich nichts; der Betreiber
+beendet beim Update einmalig alle Sitzungen, danach ist eine neue Anmeldung nötig.
+
+### Geändert
+
+- **Aktuelle Laufzeitbasis (Node 24):** Frontend und Wiki-Builder laufen beide auf Node 24
+  (`node:24-alpine`); die Abhängigkeiten werden ausschließlich aus den versionierten Lock-Dateien
+  installiert.
+- **Eingebautes Wiki auf Astro 7:** Das Wiki läuft mit Astro 7 (`^7.4.13`). Die alte
+  Inhalts-Collection samt ihrer Konfiguration ist entfernt; die Inhalte kommen unverändert aus dem
+  CMS.
+
+### Sicherheit
+
+- **Audit-Gate über beide npm-Bäume:** Die Abhängigkeitsprüfung deckt jetzt `app/frontend` und
+  `app/wiki` ab — einschließlich der Entwicklungsabhängigkeiten und gegen die jeweils versionierte
+  Lock-Datei. Vorher war nur der Produktionsumfang eines Baums geprüft. Benannte
+  Advisory-Ausnahmen gibt es nicht mehr: Jede gemeldete Schwachstelle färbt das Gate rot.
+
+### Hinweise zum Update
+
+- **Einmalige neue Anmeldung:** Der Betreiber beendet beim Update einmalig alle Sitzungen mit
+  `DELETE FROM refresh_tokens;` — die Mechanik steht in `docs/SECRETS.md` im Abschnitt `SECRET_KEY`.
+  Danach ist eine neue Anmeldung nötig. Das ist eine Handlung am Update, kein automatischer
+  Nebeneffekt: Ohne den Schritt bleiben bereits ausgestellte Token weiter gültig. Der Grund für den
+  Schritt ist eine Entscheidung, keine technische Notwendigkeit: Mit dem Austausch der
+  Token-Bibliothek (jetzt `PyJWT`) beenden wir die bestehenden Sitzungen bewusst.
+- **Stack neu erstellen:** Frontend und Wiki-Builder werden über `docker/build.sh` neu gebaut, damit
+  beide auf dem neuen Basis-Image laufen (`node:24-alpine`, ein Stock-Image ohne eigenen Build).
+- **`SECRET_KEY` prüfen:** Der Schlüssel muss mindestens 32 Zeichen haben und darf nicht der
+  Platzhalter aus der Beispieldatei sein — sonst startet die API ohne `DEBUG=true` nicht. Erzeugen
+  mit `python -c "import secrets; print(secrets.token_hex(32))"`.
+
 ## [1.1] — 2026-11-23
 
 Erste öffentliche Fassung. Sie enthält den Stand aus v3.1 und v3.2 (siehe unten) sowie die

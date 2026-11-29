@@ -10,6 +10,7 @@ import InterpretationHistoryDropdown from './InterpretationHistoryDropdown'
 import { deleteInterpretation } from '../hooks/useInterpretations'
 import { printInterpretationAsPdf } from '../utils/pdfExport'
 import { formatDateTimeValue } from '../utils/dateTime'
+import { createPickerOptions } from '../utils/pickerLocale'
 import { LoadingSpinner } from './LoadingSpinner'
 import { ErrorMessage } from './ErrorMessage'
 import { PoweruserNoticeLink } from './PoweruserNotice'
@@ -362,7 +363,7 @@ export default function InterpretationPage({
             <label>Datum & Uhrzeit</label>
             <Flatpickr
               value={datetimeLocal}
-              options={{ enableTime: true, enableSeconds: true, time_24hr: true, dateFormat: 'Y-m-d H:i:S' }}
+              options={createPickerOptions()}
               onChange={(dates) => {
                 const date = dates && dates[0]
                 if (!date) return

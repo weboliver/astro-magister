@@ -7,7 +7,7 @@ This document describes how the Astronex web stack (API, frontend, wiki, nginx) 
 
 ### Docker Compose stack (primary)
 
-The whole stack runs from [`docker/docker-compose.yml`](../docker/docker-compose.yml) with the compose project name `astronex`. All services join the internal bridge network (default name `astronex_internal`, default subnet `172.28.0.0/16`) with fixed IP addresses. Name, subnet and IP block are configurable in the `.env`:
+The whole stack runs from [`docker/docker-compose.yml`](../docker/docker-compose.yml) with the compose project name `astronex` (default; `ASTRONEX_PROJECT_NAME` selects a second, fully separate stack). All services join the internal bridge network (default name `astronex_internal`, default subnet `172.28.0.0/16`) with fixed IP addresses. Name, subnet and IP block are configurable in the `.env`:
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
@@ -22,8 +22,8 @@ The whole stack runs from [`docker/docker-compose.yml`](../docker/docker-compose
 | `db` | `postgres:16-alpine` | `astronex-db` | `<NETWORK_IP_PREFIX>.10` | `5433:5432` (host:container) |
 | `redis` | `redis:7-alpine` (AOF enabled) | `astronex-redis` | `…​.11` | — |
 | `api` | built from `docker/api.Dockerfile` → `astronex-api:dev` | `astronex-api` | `…​.12` | — |
-| `frontend` | `node:20-alpine` (Vite) | `astronex-frontend` | `…​.13` | — |
-| `wiki-builder` | `node:20-alpine` | `astronex-wiki-builder` | `…​.14` | — |
+| `frontend` | `node:24-alpine` (Vite) | `astronex-frontend` | `…​.13` | — |
+| `wiki-builder` | `node:24-alpine` | `astronex-wiki-builder` | `…​.14` | — |
 | `nginx` | built from `docker/nginx.Dockerfile` → `astronex-nginx:letsencrypt` | `astronex-nginx` | `…​.15` | `80:80`, `443:443` |
 
 Persistent data lives in named volumes: `docker_postgres_data`, `docker_redis_data`, `docker_letsencrypt_data`, `docker_certbot_webroot`.
@@ -62,7 +62,7 @@ There is no external CI/CD pipeline in the repository. Image builds and containe
 
 - **api** ([`docker/api.Dockerfile`](../docker/api.Dockerfile)): `ubuntu:24.04` with Python 3, a virtualenv at `/opt/venv` (`--system-site-packages` for GTK/GI/Cairo bindings), `requirements.lock.txt` installed via pip, and the Astro-Nex font registered via `fc-cache`.
 - **nginx** ([`docker/nginx.Dockerfile`](../docker/nginx.Dockerfile)): `alpine:3.24` with `nginx` and `certbot`.
-- **db / redis / frontend / wiki-builder**: stock upstream images (`postgres:16-alpine`, `redis:7-alpine`, `node:20-alpine`).
+- **db / redis / frontend / wiki-builder**: stock upstream images (`postgres:16-alpine`, `redis:7-alpine`, `node:24-alpine`).
 
 ### Scripts
 
@@ -87,7 +87,7 @@ For fine-grained control (e.g., only rebuild nginx), pass service names as argum
 
 ## Environment Setup
 
-The stack reads configuration exclusively from the `.env` file in the project root (passed via `--env-file ../.env` on the compose command line and via `env_file: ../.env` on the `db`, `api`, `frontend` and `nginx` services). Without it, the helper scripts abort with an error.
+The stack reads configuration exclusively from the `.env` file in the project root (passed via `--env-file ../.env` on the compose command line; `env_file: ../.env` on the `api` service, explicit `environment` allowlists on `db`, `frontend` and `nginx`). Without it, the helper scripts abort with an error.
 
 For production, at minimum set:
 

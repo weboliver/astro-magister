@@ -16,12 +16,18 @@ import 'flatpickr/dist/flatpickr.css'
 import { usePersonSelection } from '../contexts/PersonSelectionContext'
 import { useAuth } from '../contexts/AuthContext'
 import { safeNext } from '../routing/nextParam'
+import { createPickerOptions } from '../utils/pickerLocale'
 
 const DEFAULT_ROLE_OPTIONS = [
   { role_id: 1, role_name: 'Laie' },
   { role_id: 2, role_name: 'Fortgeschritten' },
   { role_id: 3, role_name: 'Experte' },
 ]
+
+// Settings-spezifischer Zusatz zur gemeinsamen Flatpickr-Basis (wertgleich zum bisherigen
+// Verhalten): Datum und Uhrzeit werden in einem Rutsch gesetzt, und auf schmalen Viewports
+// bleibt der native Dialog aktiv.
+const SETTINGS_PICKER_OVERRIDES = { closeOnSelect: false, disableMobile: true }
 
 const pad2 = (value) => String(value ?? 0).padStart(2, '0')
 
@@ -269,21 +275,13 @@ export default function Settings(){
   const filteredResidenceCities = useMemo(() => filterCitiesByPrefix(resCities, residenceCityFilter), [resCities, residenceCityFilter])
   const filteredPersonBirthCities = useMemo(() => filterCitiesByPrefix(personCities, personBirthCityFilter), [personCities, personBirthCityFilter])
   const filteredPersonResidenceCities = useMemo(() => filterCitiesByPrefix(personResCities, personResidenceCityFilter), [personResCities, personResidenceCityFilter])
-  const datePickerBaseOptions = useMemo(() => ({
-    enableTime: true,
-    enableSeconds: true,
-    time_24hr: true,
-    dateFormat: 'Y-m-d H:i:S',
-    closeOnSelect: false,
-    disableMobile: true,
-  }), [])
   const profileDatePickerOptions = useMemo(
-    () => ({ ...datePickerBaseOptions, defaultDate: profileDatePickerSeed }),
-    [datePickerBaseOptions, profileDatePickerSeed]
+    () => createPickerOptions({ ...SETTINGS_PICKER_OVERRIDES, defaultDate: profileDatePickerSeed }),
+    [profileDatePickerSeed]
   )
   const personDatePickerOptions = useMemo(
-    () => ({ ...datePickerBaseOptions, defaultDate: personDatePickerSeed }),
-    [datePickerBaseOptions, personDatePickerSeed]
+    () => createPickerOptions({ ...SETTINGS_PICKER_OVERRIDES, defaultDate: personDatePickerSeed }),
+    [personDatePickerSeed]
   )
   const personDatePickerKey = useMemo(
     () => `person-date-${editingPersonId ?? 'new'}`,

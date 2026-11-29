@@ -13,8 +13,8 @@ import React from 'react'
 import { Navigate, Outlet } from 'react-router'
 import AppShell from './App'
 import NotFound from './pages/NotFound'
-import { RequireAccess } from './auth/guards'
-import ChunkErrorBoundary from './routing/ChunkErrorBoundary'
+import { PasswordLockGate, RequireAccess } from './auth/guards'
+import ChunkErrorBoundary, { ShellErrorBoundary } from './routing/ChunkErrorBoundary'
 import { ChunkLoadError, clearChunkReloadMark, isChunkLoadError } from './routing/chunkRecovery'
 import { SynastrySelectionProvider } from './contexts/SynastrySelectionContext'
 import { pages } from './routing/pages'
@@ -96,13 +96,13 @@ function navigablePath(page) {
 }
 
 /** Zugriffsstufen aus `pages.*.access`, die einen `RequireAccess`-Guard bekommen. */
-const GUARDED_ACCESS = new Set(['auth', 'profile', 'admin'])
+const GUARDED_ACCESS = new Set(['auth', 'profile', 'admin', 'password'])
 
 /**
  * Guard-Stufe einer Seite — ausschließlich aus `page.access`. Eine Seite ohne geschützte
  * Stufe als geschützt einzuhängen ist ein Programmierfehler und bricht den Modul-Import ab.
  * @param {Object} page - Eintrag aus `pages`
- * @returns {'auth'|'profile'|'admin'} Stufe für `RequireAccess`
+ * @returns {'auth'|'profile'|'admin'|'password'} Stufe für `RequireAccess`
  */
 function guardLevel(page) {
   if (GUARDED_ACCESS.has(page.access)) return page.access
@@ -143,8 +143,9 @@ export const routes = [
   {
     path: '/',
     Component: AppShell,
-    // Fallback für Fehler der Hülle selbst (Menü/Footer können dann nicht bleiben).
-    ErrorBoundary: ChunkErrorBoundary,
+    // Fallback für Fehler der Hülle selbst (Menü/Footer können dann nicht bleiben);
+    // `ShellErrorBoundary` setzt den Seitenrand, den sonst `.app-shell` trägt.
+    ErrorBoundary: ShellErrorBoundary,
     children: [
       {
         // Pfadlose Kind-Route über **allen** Seiten: ein fehlgeschlagenes Seiten-`lazy`
@@ -153,7 +154,13 @@ export const routes = [
         // bleiben (wie bei der 404-Seite).
         ErrorBoundary: ChunkErrorBoundary,
         children: [
-          { index: true, ...toRoute(assertPublic(pages.home)) },
+          {
+            // Der Home-Index bleibt öffentlich (anonyme Startseite, `data-session="anonymous"`),
+            // aber ein gesperrtes Konto landet nach dem Login hier statt auf dem Dashboard und
+            // wird auf die Wechselseite umgeleitet — `RequireAccess` läuft auf `/` nicht (D-12).
+            element: <PasswordLockGate />,
+            children: [{ index: true, ...toRoute(assertPublic(pages.home)) }],
+          },
           publicRoute(pages.wiki),
           publicRoute(pages.wikiEntry),
           guarded(pages.horoscope),
@@ -202,6 +209,18 @@ export const routes = [
         ],
       },
     ],
+  },
+  {
+    // Erzwungene Passwortänderung (D-12/P-12): Geschwister-Route der `/`-AppShell-Route, nicht
+    // Kind — sonst kämen Menü und Footer mit. Der Layout-Wrapper liegt außen, damit auch der
+    // Ladezustand des Guards im `.password-layout` sitzt.
+    path: pages.passwordChange.path.slice(1),
+    element: (
+      <div className="password-layout">
+        <RequireAccess level={guardLevel(pages.passwordChange)} />
+      </div>
+    ),
+    children: [{ index: true, ...toRoute(pages.passwordChange) }],
   },
 ]
 

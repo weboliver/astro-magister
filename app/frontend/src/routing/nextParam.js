@@ -14,10 +14,12 @@ import { matchPath } from 'react-router'
 import { pages } from './pages'
 
 /**
- * Login und Registrierung sind als Rückweg sinnlos: nach dem Login würde die Maske erneut
- * erscheinen. Der Ausschluss läuft über die `pages`-Schlüssel, nicht über ein zweites Pfad-Array.
+ * Login, Registrierung und die Passwortwechsel-Seite sind als Rückweg sinnlos: nach dem Login
+ * würde die Maske erneut erscheinen, und nach dem Wechsel führte der Rückweg auf die
+ * Wechselseite selbst (P-13). Der Ausschluss läuft über die `pages`-Schlüssel, nicht über ein
+ * zweites Pfad-Array.
  */
-const EXCLUDED_KEYS = new Set(['login', 'register'])
+const EXCLUDED_KEYS = new Set(['login', 'register', 'passwordChange'])
 
 /** Akzeptierte Ziele: alle Seitenpfade außer Login/Registrierung. */
 const NEXT_PATTERNS = Object.entries(pages)
