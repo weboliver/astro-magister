@@ -29,10 +29,13 @@ function PersonSignGlyph({ persons, selectedPersonId }){
   }, [persons, selectedPersonId, profile])
 
   useEffect(() => {
+    // A5-09: Lebendigkeitsmarke wie in `WikiPageShortcut.jsx` — der Rückruf einer vorigen Person
+    // darf den Aszendenten der aktuellen Person nicht mehr überschreiben (schneller Wechsel A → B).
+    let active = true
     setAscendantName(null)
-    if (!info?.birth) return
+    if (!info?.birth) return () => { active = false }
     const b = info.birth
-    if (b.y == null || b.m == null || b.d == null) return
+    if (b.y == null || b.m == null || b.d == null) return () => { active = false }
     const params = new URLSearchParams({
       birth_year: b.y,
       birth_month: b.m || 1,
@@ -46,8 +49,12 @@ function PersonSignGlyph({ persons, selectedPersonId }){
     })
     fetch(apiUrl(`/ascendant?${params}`))
       .then(r => r.ok ? r.json() : null)
-      .then(data => { if (data?.ascendant_sign_index != null) setAscendantName(zodiacNames[data.ascendant_sign_index]) })
+      .then(data => {
+        if (!active) return
+        if (data?.ascendant_sign_index != null) setAscendantName(zodiacNames[data.ascendant_sign_index])
+      })
       .catch(() => {})
+    return () => { active = false }
   }, [info?.birth])
 
   if (!info) return null

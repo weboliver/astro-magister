@@ -24,19 +24,53 @@ from app.services.providers._cache import (
 
 logger = logging.getLogger(__name__)
 
-# Model mapping per D-06
-MISTRAL_MODEL_SMALL = "mistral-small-latest"
-MISTRAL_MODEL_MEDIUM = "mistral-medium-latest"
-MISTRAL_MODEL_LARGE = "mistral-large-latest"
+# Model mapping per D-06 — bewusst auf feste Versionen gepinnt, keine "-latest"-Aliase.
+# Alle drei Aliase zeigen inzwischen auf Reasoning-faehige Modelle. "mistral-large-latest"
+# (Large 4) denkt standardmaessig: es streamt zuerst lange nur Denk-Bloecke (ThinkChunk), die
+# Antwort kommt dann fast am Stueck, und reasoning_effort="none" lehnt die API ab. Small und
+# Medium denken derzeit nicht von sich aus; ein Alias-Wechsel koennte das aber jederzeit
+# aendern. Neue Versionen werden deshalb bewusst hier umgestellt.
+# Experte laeuft auf Medium und hebt sich ueber das groessere Token-Budget ab (siehe __init__).
+MISTRAL_MODEL_SMALL = "mistral-small-2603"
+MISTRAL_MODEL_MEDIUM = "mistral-medium-2604"
 DEFAULT_MISTRAL_MODEL = MISTRAL_MODEL_SMALL
 
 _MISTRAL_CACHE = create_provider_cache(
     prefix="mistral",
     max_entries=int(app_config.MISTRAL_CACHE_MAXSIZE),
     ttl_seconds=int(app_config.MISTRAL_CACHE_TTL),
-    redis_url=(app_config.get_env_setting("REDIS_URL") or "").strip() or None,
+    redis_url=app_config.get_store_url() or None,
     cache_backend_type=(app_config.get_env_setting("PERPLEXITY_CACHE_BACKEND") or "local").strip().lower(),
 )
+
+
+def _content_to_text(content: Any) -> str:
+    """Normalize Mistral message/delta content to plain text.
+
+    Reasoning-capable models return ``content`` not as ``str`` but as a list of
+    chunks (``TextChunk`` plus ``ThinkChunk`` with the model's reasoning). Only
+    the text chunks are user-facing; thinking chunks are dropped, otherwise the
+    SDK objects reach JSON serialization ("ThinkChunk is not JSON serializable").
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        parts: List[str] = []
+        for chunk in content:
+            if isinstance(chunk, str):
+                parts.append(chunk)
+                continue
+            chunk_type = chunk.get("type") if isinstance(chunk, dict) else getattr(chunk, "type", None)
+            if chunk_type == "thinking":
+                continue
+            text = chunk.get("text") if isinstance(chunk, dict) else getattr(chunk, "text", None)
+            if isinstance(text, str):
+                parts.append(text)
+        return "".join(parts)
+    text = getattr(content, "text", None)
+    return text if isinstance(text, str) else ""
 
 
 def _format_mistral_error(exc: Exception) -> str:
@@ -81,10 +115,8 @@ class MistralClient(ChatProvider):
         self.api_key = api_key or app_config.MISTRAL_API_KEY
 
         # Resolve model from role type (D-06)
-        if self.role_type == "Experte":
-            self._model = MISTRAL_MODEL_LARGE
-        elif self.role_type == "Fortgeschritten":
-            self._model = MISTRAL_MODEL_MEDIUM  
+        if self.role_type in ("Experte", "Fortgeschritten"):
+            self._model = MISTRAL_MODEL_MEDIUM
         else:
             self._model = MISTRAL_MODEL_SMALL
 
@@ -92,7 +124,7 @@ class MistralClient(ChatProvider):
         if self.role_type == "Fortgeschritten":
             self._max_tokens = 12288
         elif self.role_type == "Experte":
-            self._max_tokens = 16384
+            self._max_tokens = 32768
         else:
             self._max_tokens = 8192
 
@@ -194,7 +226,7 @@ class MistralClient(ChatProvider):
                     messages=messages,
                     max_tokens=self._max_tokens
                 )
-                return res.choices[0].message.content
+                return _content_to_text(res.choices[0].message.content)
             except Exception as e:
                 last_error = e
                 error_str = str(e).lower()
@@ -239,7 +271,7 @@ class MistralClient(ChatProvider):
                     max_tokens=self._max_tokens,
                 )
                 async for chunk in stream:
-                    delta = chunk.data.choices[0].delta.content
+                    delta = _content_to_text(chunk.data.choices[0].delta.content)
                     if delta:
                         yield delta
                 return
@@ -278,7 +310,7 @@ class MistralClient(ChatProvider):
                     max_tokens=self._max_tokens,
                 )
                 async for chunk in stream:
-                    delta = chunk.data.choices[0].delta.content
+                    delta = _content_to_text(chunk.data.choices[0].delta.content)
                     if delta:
                         yield delta
                 return

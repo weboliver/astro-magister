@@ -39,21 +39,12 @@ def get_engine():
     return engine
 
 
-def get_session(request_state=None):
-    """
-    Get a database session.
-    
-    If request_state is provided (from middleware), returns the request-scoped session.
-    Otherwise, creates a new session (backward compatibility).
-    """
-    if request_state and hasattr(request_state, 'db_session'):
-        return request_state.db_session
-    return SessionLocal()
+def get_session():
+    """Return a new database session; the caller closes it.
 
-
-# For use in FastAPI dependencies
-def get_db_from_request(request) -> SessionLocal:
-    """Get database session from request state. Creates new session if not available."""
-    if hasattr(request.state, 'db_session'):
-        return request.state.db_session
+    Until 62.1 this took an optional request-state argument and handed back the session
+    the removed DB middleware had stored on the request. No caller ever passed it, and
+    nothing ever read that attribute (D-07/N-2): argument, branch and their writer in
+    ``app/db/middleware.py`` are gone.
+    """
     return SessionLocal()

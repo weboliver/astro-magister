@@ -53,6 +53,16 @@ export default function Register(){
   const handleShowPasswordRelease = () => setShowPassword(false)
   const handleShowConfirmPress = () => setShowConfirmPassword(true)
   const handleShowConfirmRelease = () => setShowConfirmPassword(false)
+  // A5-02: Tastatur und Voice-Control lösen nur `click` aus (`detail === 0`); ein Zeiger-Klick
+  // hat `detail >= 1` und gehört zum Halten (mousedown/mouseup), das unverändert bleibt.
+  const handleShowPasswordToggle = (e) => {
+    if (e.detail !== 0) return
+    setShowPassword((visible) => !visible)
+  }
+  const handleShowConfirmToggle = (e) => {
+    if (e.detail !== 0) return
+    setShowConfirmPassword((visible) => !visible)
+  }
   const [msg, setMsg] = useState('')
   const [msgTone, setMsgTone] = useState('info')
   const [busy, setBusy] = useState(false)
@@ -336,6 +346,7 @@ export default function Register(){
             <input id="register-password" type={showPassword ? 'text' : 'password'} value={password} onChange={e=>{ setPassword(e.target.value); disarmAutoContinue() }} />
             <button
               type="button"
+              onClick={handleShowPasswordToggle}
               onMouseDown={handleShowPasswordPress}
               onMouseUp={handleShowPasswordRelease}
               onMouseLeave={handleShowPasswordRelease}
@@ -343,6 +354,7 @@ export default function Register(){
               onTouchEnd={handleShowPasswordRelease}
               style={{marginLeft:8, cursor: 'pointer', padding: '5px 5px'}}
               aria-label={showPassword ? 'Passwort verbergen' : 'Passwort anzeigen'}
+              aria-pressed={showPassword}
             >
               {showPassword ? '🙈' : '👁️'}
             </button>
@@ -354,6 +366,7 @@ export default function Register(){
             <input id="register-confirm-password" type={showConfirmPassword ? 'text' : 'password'} value={confirmPassword} onChange={e=>{ setConfirmPassword(e.target.value); disarmAutoContinue() }} />
             <button
               type="button"
+              onClick={handleShowConfirmToggle}
               onMouseDown={handleShowConfirmPress}
               onMouseUp={handleShowConfirmRelease}
               onMouseLeave={handleShowConfirmRelease}
@@ -361,6 +374,7 @@ export default function Register(){
               onTouchEnd={handleShowConfirmRelease}
               style={{marginLeft:8, cursor: 'pointer', padding: '5px 5px'}}
               aria-label={showConfirmPassword ? 'Bestätigung verbergen' : 'Bestätigung anzeigen'}
+              aria-pressed={showConfirmPassword}
             >
               {showConfirmPassword ? '🙈' : '👁️'}
             </button>

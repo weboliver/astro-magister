@@ -1,6 +1,7 @@
 import React from 'react'
 
-const BMC_LINK = 'https://buymeacoffee.com/shinengakic'
+/** Einzige Quelle der „Buy me a coffee"-URL — auch der Composer-Hinweis-Slot liest sie hier. */
+export const BMC_LINK = 'https://buymeacoffee.com/shinengakic'
 
 /**
  * PoweruserNotice - Displays a message with a link to support the project via Buy Me a Coffee

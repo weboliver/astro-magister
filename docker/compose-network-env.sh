@@ -4,7 +4,7 @@
 # docker-compose.yml liest NETWORK_NAME, NETWORK_SUBNET und NETWORK_IP_PREFIX direkt
 # aus der .env (Compose-Interpolation). NETWORK_IP_PREFIX sind die ersten drei Oktette
 # von NETWORK_SUBNET; daraus werden die statischen Container-IPs .10 bis .15 gebildet
-# (db .10, redis .11, api .12, frontend .13, wiki-builder .14, nginx .15).
+# (db .10, valkey .11, api .12, frontend .13, wiki-builder .14, nginx .15).
 #
 # Ist NETWORK_IP_PREFIX in der .env nicht gesetzt, wird er hier aus NETWORK_SUBNET
 # abgeleitet und exportiert — so genügt es, nur das Subnetz zu ändern.

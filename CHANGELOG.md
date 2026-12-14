@@ -7,6 +7,52 @@ Format: [Keep a Changelog](https://keepachangelog.com/de/1.0.0/); die interne Me
 dokumentiert ältere Versionen. Ab `1.1` folgt die Nummerierung den öffentlichen Releases; `v3.1`
 und `v3.2` darunter tragen noch die interne Meilenstein-Nummer.
 
+## [1.3] — unveröffentlicht
+
+### Behoben
+
+- **KI-Auswertungen brechen nicht mehr ab:** Bei einigen Auswertungen, etwa eines Transits,
+  erschien statt des Textes die Meldung `Object of type ThinkChunk is not JSON serializable`.
+  Ursache waren Mistral-Modelle, die vor der Antwort eigene Denkschritte mitschicken. Diese
+  Denkschritte werden jetzt verworfen, angezeigt wird nur der eigentliche Text.
+- **Der Text erscheint wieder fortlaufend:** In der Stufe „Experte“ stand lange nur „Analyse wird
+  erstellt …“, und der Text kam am Ende in einem Stück. Die Auswertung läuft jetzt auf einem
+  Modell ohne vorgeschaltete Denkphase, der Text baut sich wieder Wort für Wort auf.
+
+### Geändert
+
+- **Feste KI-Modellversionen:** Jede Stufe nutzt eine fest eingestellte Modellversion statt eines
+  Alias, der beim Anbieter jederzeit auf ein anderes Modell umgestellt werden kann. Laie läuft auf
+  `mistral-small-2603`, Fortgeschritten und Experte auf `mistral-medium-2604`.
+- **Ausführlichere Experten-Auswertungen:** „Experte“ nutzt dasselbe Modell wie
+  „Fortgeschritten“ und hebt sich durch den größeren Antwortumfang ab. Dieser ist doppelt so groß
+  wie bisher: 32768 statt 16384 Tokens, bei Folgefragen 36864 statt 20480. Ausführliche
+  Auswertungen dauern dadurch etwas länger.
+- **Auswertungen als Chat-Verlauf:** Die KI-Interaktion auf allen sechs Auswertungsseiten liest
+  sich jetzt wie ein Chat. Die Erstantwort steht als erste Nachricht, jede Zusatzfrage erscheint
+  direkt darunter mit ihrer eigenen Antwort, und die Antwort baut sich während des Schreibens Wort
+  für Wort auf. Das Eingabefeld (der „Composer“) sitzt als Fuß der Verlaufs-Karte und bleibt auch
+  auf schmalen Bildschirmen erreichbar.
+- **Stillgelegte Altadressen:** Adressen eines früheren Webauftritts unter `/event/` antworten
+  jetzt mit `410 Gone` statt mit einer leeren Seite. Lesezeichen und Suchmaschinen erfahren damit
+  eindeutig, dass es diese Seiten nicht mehr gibt.
+
+### Beim Upgrade beachten
+
+- **Die JWT-Blacklist geht verloren:** Der bisherige Zwischenspeicher wird nicht weitergeführt,
+  deshalb geht seine Liste gesperrter Anmeldungen verloren. Ein Zugangstoken, das vor dem Update
+  abgemeldet wurde, gilt bis zu seinem Ablauf wieder — höchstens 60 Minuten lang. Die
+  Erneuerungs-Token sind nicht betroffen: sie liegen in der Datenbank, nicht im Speicher.
+- **Der bisherige Zwischenspeicher startet leer:** Sein Datenvolumen wird bewusst nicht
+  wiederverwendet. Die darin liegenden Dateien tragen das alte Speicherformat `REDIS0012`, das
+  Valkey 9.2.1 unter der Standardprüfung `rdb-version-check strict` ablehnt — mit dem alten
+  Volumen würde der Dienst nie gesund und die API nie starten. Der neue Speicher beginnt deshalb
+  leer; am Umstiegstag wurden darin 0 Einträge gemessen, es ging also kein Inhalt verloren.
+- **Ablauf und Rückweg:** Die vollständige Reihenfolge des Updates steht in `docs/DEPLOYMENT.md`
+  im Runbook „Upgrading 1.2 → 1.3“; derselbe Abschnitt beschreibt den Rückweg zu PostgreSQL 16.
+  Beide Einmalverluste sind Handlungen am Update, keine automatischen Nebeneffekte — das alte
+  Datenvolumen bleibt unangetastet und wird nie wieder eingebunden.
+
 ## [1.2] — 2026-11-29
 
 Diese Fassung stellt die Laufzeitbasis von Web-Anwendung und Wiki auf die aktuelle Node-Linie und

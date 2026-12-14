@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+import asyncio
 import logging
 import secrets
 
@@ -524,6 +525,13 @@ def delete_old_auth_audit_logs(*, older_than_months: int = 3) -> dict:
 def delete_old_users_with_empty_profile(*, older_than_months: int = 1) -> dict:
     """Delete users older than specified months with empty/incomplete profiles.
 
+    Admins are excluded (WR-01): the bootstrap admin is created with a profile that has
+    ``birth_year=None`` until the first person is entered, so without the
+    ``isadmin IS NOT TRUE`` filter the cleanup would delete the only admin account after
+    one month. ``IS NOT TRUE`` also matches ``NULL``, therefore a user without any
+    ``UserProfile`` row stays deletable — the ``outerjoin`` below must not become a
+    ``join``, or that half of the function would silently stop working.
+
     Args:
         older_than_months: Delete users older than this many months (default 1).
 
@@ -542,6 +550,7 @@ def delete_old_users_with_empty_profile(*, older_than_months: int = 1) -> dict:
                 .outerjoin(UserProfile, UserProfile.user_id == User.id)
                 .filter(User.created < cutoff)
                 .filter((UserProfile.user_id.is_(None)) | (UserProfile.birth_year.is_(None)))
+                .filter(UserProfile.isadmin.is_not(True))
                 .all()
             )
         ]
@@ -991,15 +1000,11 @@ def user_to_dict(user: User) -> dict:
     }
 
 
-async def authenticate_by_username(username: str, password: str) -> Optional[User]:
-    """Authenticate a user by username and password (async).
+def _authenticate_by_username_sync(username: str, password: str) -> Optional[User]:
+    """Blocking body of :func:`authenticate_by_username` — runs in the threadpool.
 
-    Args:
-        username: Username to authenticate.
-        password: Plain text password to verify.
-
-    Returns:
-        User object if authenticated, None otherwise.
+    Keeps the session lifecycle and the bcrypt verify in one place; ``asyncio.to_thread``
+    moves it off the event loop (N-1).
     """
     session = get_session()
     try:
@@ -1014,26 +1019,33 @@ async def authenticate_by_username(username: str, password: str) -> Optional[Use
         session.close()
 
 
-async def create_user_with_username(
+async def authenticate_by_username(username: str, password: str) -> Optional[User]:
+    """Authenticate a user by username and password (async).
+
+    The blocking half — SQLAlchemy query plus bcrypt verify (~250 ms) — runs in
+    :func:`asyncio.to_thread`. Without the offload every unauthenticated login stalls the
+    whole uvicorn worker, including SSE streams and health checks (N-1, twin of WR-02).
+
+    Args:
+        username: Username to authenticate.
+        password: Plain text password to verify.
+
+    Returns:
+        User object if authenticated, None otherwise.
+    """
+    return await asyncio.to_thread(_authenticate_by_username_sync, username, password)
+
+
+def _create_user_with_username_sync(
     username: str,
     password: str,
     is_superuser: bool = False,
     must_change_password: bool = False,
 ) -> User:
-    """Create a new user with username and password (async).
+    """Blocking body of :func:`create_user_with_username` — runs in the threadpool.
 
-    Args:
-        username: Desired username.
-        password: Plain text password.
-        is_superuser: Whether to grant admin/superuser status.
-        must_change_password: Whether the account is locked to the password-change page
-            until the initial password has been replaced (Phase 54.2, D-10).
-
-    Returns:
-        Created User object.
-
-    Raises:
-        UserAlreadyExists: If username already exists.
+    Keeps the session lifecycle and the bcrypt hash in one place; ``asyncio.to_thread``
+    moves it off the event loop (N-1).
     """
     session = get_session()
     try:
@@ -1062,15 +1074,41 @@ async def create_user_with_username(
         session.close()
 
 
-async def get_user_by_id_async(user_id: int) -> Optional[User]:
-    """Get a user by ID with profile loaded (async).
+async def create_user_with_username(
+    username: str,
+    password: str,
+    is_superuser: bool = False,
+    must_change_password: bool = False,
+) -> User:
+    """Create a new user with username and password (async).
+
+    The blocking half — duplicate check, bcrypt hash (~250 ms) and the two inserts — runs in
+    :func:`asyncio.to_thread`, so a registration cannot stall the worker's event loop (N-1).
 
     Args:
-        user_id: The user ID to retrieve.
+        username: Desired username.
+        password: Plain text password.
+        is_superuser: Whether to grant admin/superuser status.
+        must_change_password: Whether the account is locked to the password-change page
+            until the initial password has been replaced (Phase 54.2, D-10).
 
     Returns:
-        User object with profile, or None if not found.
+        Created User object.
+
+    Raises:
+        UserAlreadyExists: If username already exists.
     """
+    return await asyncio.to_thread(
+        _create_user_with_username_sync,
+        username,
+        password,
+        is_superuser,
+        must_change_password,
+    )
+
+
+def _get_user_by_id_sync(user_id: int) -> Optional[User]:
+    """Blocking body of :func:`get_user_by_id_async` — runs in the threadpool."""
     session = get_session()
     try:
         return session.query(User).options(joinedload(User.profile)).filter(User.id == user_id).first()
@@ -1078,10 +1116,28 @@ async def get_user_by_id_async(user_id: int) -> Optional[User]:
         session.close()
 
 
+async def get_user_by_id_async(user_id: int) -> Optional[User]:
+    """Get a user by ID with profile loaded (async).
+
+    The joined load runs in :func:`asyncio.to_thread`; the returned user carries its profile,
+    so callers never trigger a lazy load on a detached instance (N-1).
+
+    Args:
+        user_id: The user ID to retrieve.
+
+    Returns:
+        User object with profile, or None if not found.
+    """
+    return await asyncio.to_thread(_get_user_by_id_sync, user_id)
+
+
 async def issue_access_token(user: User) -> str:
     """Issue a JWT access token for a user (async).
 
     Builds the token manually to include a `jti` claim required for blacklisting.
+
+    Deliberately **not** offloaded via ``asyncio.to_thread`` (N-1): no DB I/O, no bcrypt,
+    only an HS256 encode in the microsecond range — a thread hop would be pure overhead.
 
     Args:
         user: User object to issue token for.

@@ -5,5 +5,9 @@ Allow: /
 # Kein Seitenpfad wird gesperrt — eine gesperrte Seite darf ihr noindex nie zeigen,
 # die Sperre würde die noindex-Anweisung aufheben (D-23, SEO-10).
 Disallow: /api/
+# Ausnahme: die Startseite lädt ihre Beitragsliste per JavaScript aus diesem Endpunkt.
+# Gesperrt rendert Google nur „Beiträge konnten nicht geladen werden." und meldet die
+# Startseite als Soft 404. Die längere Allow-Regel gewinnt gegen `Disallow: /api/`.
+Allow: /api/wiki/home-cards
 
 Sitemap: https://www.astro-magister.de/sitemap.xml

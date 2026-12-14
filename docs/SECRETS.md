@@ -51,7 +51,7 @@ bytes), which is URL-safe inside `DATABASE_URL`. An existing `.env` is never mod
 `POSTGRES_PASSWORD` only when it initialises an empty data directory. This stack keeps its data in
 the named volume `docker_postgres_data` (compose key `postgres_data` with an explicit `name:`), so
 the database is already initialised and the image ignores the new value
-(`docker/docker-compose.yml:239-240`).
+(`docker/docker-compose.yml:265-266`).
 
 **Invalidates:** no user login. Existing sessions keep working; new connections authenticate with
 the new password, which is why the api container is recreated. Whether connections already open in

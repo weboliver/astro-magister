@@ -4,7 +4,7 @@ from sqlalchemy import func
 
 from app.db.session import get_session
 from app.db.models.locations import CountryName, WorldAdminRegion, Location, UsaState
-from astronex.countries import COUNTRY_TRANSLATIONS
+from app.services.astro_env import COUNTRY_TRANSLATIONS
 from app.routers.auth import require_authenticated_user
 
 router = APIRouter(tags=["locations"], dependencies=[Depends(require_authenticated_user)])

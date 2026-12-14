@@ -9,8 +9,6 @@ from time import perf_counter
 import asyncio
 import logging
 
-from app.db.middleware import DatabaseMiddleware
-
 try:
     from dotenv import load_dotenv
 except Exception:
@@ -54,7 +52,7 @@ from app.routers.seo import router as seo_router
 from app.routers.covers import router as covers_router
 from app.routers.interpretations import router as interpretations_router
 from app.services.performance import PerformanceMonitor
-from app.services.db_init import BOOTSTRAP_FAILED, bootstrap_report_path, init_users_db
+from app.services.db_init import DB_INIT_FAILED, bootstrap_report_path, init_users_db
 
 
 def _configure_logging() -> logging.Logger:
@@ -90,8 +88,11 @@ async def lifespan(app: FastAPI):
     try:
         app.state.db_init_report = await init_users_db()
     except Exception as e:
-        # WR-05: /health is public; expose the stable code only, details go to the log.
-        app.state.db_init_report = [BOOTSTRAP_FAILED]
+        # WR-05/IN-03: /health is public; expose the stable code only, details go to the
+        # log. This handler covers every failure that is *not* the admin bootstrap —
+        # alembic, role seeding, the connection — so the code must not claim the
+        # bootstrap failed.
+        app.state.db_init_report = [DB_INIT_FAILED]
         LOGGER.warning(f"Database initialization failed: {e}")
     # Refresh glyph cache with DB accent colors
     try:
@@ -101,23 +102,47 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         LOGGER.warning(f"Glyph cache refresh failed (non-fatal): {e}")
 
+    # D-18: täglicher Cleanup-Sweep (leere Profile 1 Monat, Audit-Log 3 Monate,
+    # abgelaufene Refresh-Token). Ein Task pro Worker; der Postgres-Advisory-Lock
+    # entscheidet, welcher Worker tatsächlich aufräumt, und die Startverzögerung hält den
+    # Sweep aus dem Startpfad der vier gleichzeitig hochfahrenden Worker. Fehler im Sweep
+    # sind nicht fatal (der Task loggt sie und läuft weiter). ASTRONEX_CLEANUP_ENABLED=0
+    # schaltet ihn ohne Rebuild ab; der Import bleibt lokal wie beim Glyph-Cache daneben.
+    cleanup_stop = None
+    cleanup_task = None
+    try:
+        from app.services import retention
+        if retention.cleanup_enabled():
+            cleanup_stop = asyncio.Event()
+            cleanup_task = asyncio.create_task(retention.sweep_loop(cleanup_stop))
+            LOGGER.info("Cleanup sweep scheduled (start delay %ss)", retention.CLEANUP_START_DELAY_SECONDS)
+        else:
+            LOGGER.info("Cleanup sweep disabled via ASTRONEX_CLEANUP_ENABLED")
+    except Exception as e:
+        LOGGER.warning(f"Cleanup sweep not started (non-fatal): {e}")
+
     # ensure country translations use German labels in the UI
     try:
-        import astronex.countries as ac
-        ac.install('de')
+        from app.services.astro_env import install_country_translations
+        install_country_translations('de')
     except Exception as e:
         LOGGER.debug(f"Country translations not available: {e}")
     print(f"INIT Done in: {home_dir}")
     try:
         yield
     finally:
-        pass
+        # D-18: Sweep sauber beenden — Stop-Signal setzen, Task abbrechen und auf ihn
+        # warten (return_exceptions=True), damit beim Shutdown kein Task hängen bleibt.
+        if cleanup_task is not None:
+            cleanup_stop.set()
+            cleanup_task.cancel()
+            await asyncio.gather(cleanup_task, return_exceptions=True)
 
 # Create FastAPI app with lifespan handler
 app = FastAPI(
     title="Astronex API",
     description="Ephemeris and astrological calculations using Swiss Ephemeris 2025",
-    version="1.0.0",
+    version="1.3",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -132,8 +157,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-# Add database middleware for request-scoped sessions
-app.add_middleware(DatabaseMiddleware)
 performance_monitor = PerformanceMonitor()
 app.state.performance_monitor = performance_monitor
 LOGGER = _configure_logging()
@@ -145,7 +168,7 @@ home_dir = Path.home().joinpath('.astronex')
 home_dir.mkdir(parents=True, exist_ok=True)
 app.home_dir = str(home_dir)
 app.config_file = 'cfg.ini'
-app.version = '1.2'
+app.version = '1.3'
 
 turnstile_secret = app_config.get_env_setting("TURNSTILE_SECRET_KEY")
 if _is_placeholder_secret(turnstile_secret):
@@ -203,7 +226,7 @@ app.include_router(interpretations_router)
 def read_root():
     return {
         "name": "Astro-Magister API",
-        "version": "1.0.0",
+        "version": "1.3",
         "description": "Ephemeris and astrological calculations"}
 
 @app.get("/health", tags=["system"])
@@ -217,14 +240,15 @@ def health_check(request: Request):
         pass
 
     # Bootstrap report (Phase 54.2, PR-03): app.state is per worker, so /health must also
-    # read the shared report file. The getattr keeps a TestClient without lifespan at
-    # "ok"; a missing or unreadable file simply contributes nothing.
+    # read the shared report file. The file is the cross-worker bootstrap truth and is
+    # read first; the per-worker state follows because it alone carries a worker's own
+    # init failure (``db_init_failed``, IN-03) — that code never reaches the file, so
+    # treating the state as a mere OSError fallback would hide a failed ``alembic
+    # upgrade`` behind any report an earlier worker had written (Plan-Review K-07). Both
+    # sources are united, order preserved, duplicates removed. The getattr keeps a
+    # TestClient without lifespan at "ok"; a missing or unreadable file contributes
+    # nothing.
     report_lines: list[str] = []
-    state_report = getattr(request.app.state, "db_init_report", None) or []
-    for line in state_report:
-        text = str(line).strip()
-        if text and text not in report_lines:
-            report_lines.append(text)
     try:
         with open(bootstrap_report_path(), encoding="utf-8") as handle:
             for raw_line in handle:
@@ -233,6 +257,11 @@ def health_check(request: Request):
                     report_lines.append(text)
     except OSError:
         pass
+    state_report = getattr(request.app.state, "db_init_report", None) or []
+    for line in state_report:
+        text = str(line).strip()
+        if text and text not in report_lines:
+            report_lines.append(text)
 
     warnings: list[str] = []
     if not font_ok:

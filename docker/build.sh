@@ -37,6 +37,12 @@ if [ "${ASTRONEX_ENV_CREATED:-0}" = "1" ]; then
   trap 'rc=$?; ASTRONEX_ENV_SETUP_RC=$rc; astronex_env_setup_report; exit $rc' EXIT
 fi
 
+# CR-01: ein 1.2-Volume (PG16 an der Volume-Wurzel) darf keinen leeren PG18-Cluster
+# starten — die Sperre liest die Lage der PG_VERSION vor jedem Compose-Aufruf.
+# shellcheck source=docker/pg-version-guard.sh
+source "${SCRIPT_DIR}/pg-version-guard.sh"
+astronex_pg_version_guard
+
 # shellcheck source=docker/compose-network-env.sh
 source "${SCRIPT_DIR}/compose-network-env.sh"
 astronex_network_env "${ENV_FILE}"

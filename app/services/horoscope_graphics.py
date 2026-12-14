@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from typing import Optional
 
 from fastapi import FastAPI
-from astronex import gi_init  # noqa: F401
+from app.services.astro_env import gi_init  # noqa: F401
 try:
     from gi.repository import cairo as gi_cairo
     if not hasattr(gi_cairo, 'ImageSurface'):
@@ -14,7 +14,7 @@ except (ImportError, AttributeError):
     import cairo
 from pytz import timezone as pytz_timezone
 
-from astronex.chart import Chart
+from app.services.astro_env import Chart
 from app import config as app_config
 
 from app.schemas.datetime_models import DateTimeRequest

@@ -1103,6 +1103,12 @@ def trigger_astro_build():
     except TimeoutError as exc:
         raise HTTPException(status_code=504, detail='Wiki build timed out') from exc
     except urllib.error.URLError as e:
+        # urllib wraps a *connect* timeout in URLError(reason=socket.timeout) instead of
+        # raising TimeoutError, so the branch above only catches a read timeout. Without
+        # this check a reachable-but-slow builder is reported as "unreachable" (503) and
+        # the operator is sent to the wrong place: 504 = too slow, 503 = not there.
+        if isinstance(e.reason, TimeoutError):
+            raise HTTPException(status_code=504, detail='Wiki build timed out') from e
         raise HTTPException(status_code=503, detail=f'Build server unreachable: {e}')
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))

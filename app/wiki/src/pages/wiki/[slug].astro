@@ -3,7 +3,7 @@ import Layout from '../../layouts/Layout.astro'
 import { DEFAULT_COVER_URL } from '../../services/covers.js'
 import { ORGANIZATION_ID } from '../../../../frontend/src/services/canonical.js'
 import { relatedEntries } from '../../services/related.mjs'
-import { marked } from 'marked'
+import { renderMarkdown } from '../../services/markdown.js'
 
 export async function getStaticPaths() {
   // Dieselbe Quelle wie die Übersicht: eine öffentliche Definition (D-13), ohne Deckel.
@@ -95,7 +95,7 @@ const jsonLd = [
 ]
 
 const rawContent = (entry.entry_content || '').replace(/^# .+\n+/, '').trim()
-const contentHtml = marked.parse(rawContent)
+const contentHtml = renderMarkdown(rawContent)
 ---
 <Layout title={title} description={description} canonicalPath={publicPath} jsonLd={jsonLd}>
   <div style="margin-bottom:12px">

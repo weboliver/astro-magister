@@ -20,10 +20,15 @@ Rotation procedures for these values and what a rotation invalidates are documen
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `DEBUG` | Optional | `false` | Boolean (`1`/`true`/`yes`/`on`). In dev mode relaxes `SECRET_KEY` validation, accepts placeholder Turnstile keys, runs the Vite dev server (Docker) and uses local mkcert HTTPS certificates (Nginx). On the first run that creates `.env`, `docker/build.sh` asks once at a terminal (Enter/unknown = `true`, `n`/`nein`/`no` = `false`); `--production`/`--debug=false` skip the question for unattended runs, and without a TTY the default is `true`. |
-| `SECRET_KEY` | **Required** | — | JWT signing secret, minimum 32 characters. Startup fails with `ValueError` if missing or too short and `DEBUG` is not `true`. Generate with `python -c "import secrets; print(secrets.token_hex(32))"`. |
+| `SECRET_KEY` | **Required** | — | JWT signing secret, minimum 32 characters after trimming whitespace. The `.env.example` placeholder `CHANGE_ME` (and the older placeholder `replace-this-with-a-secure-random-key`) is rejected case-insensitively before the length check. Startup fails with `ValueError` if the key is a placeholder, missing or too short and `DEBUG` is not `true`; in debug mode it only logs a warning. The message reports the length, never the value. `docker/build.sh` generates a 64-hex-character key when it creates a fresh `.env`. Generate one manually with `python -c "import secrets; print(secrets.token_hex(32))"`. |
 | `ADMIN_PASSWORD` | **Required for the initial setup** | — | Initial password of the bootstrap account `admin`; used only on a fresh database. `docker/build.sh` generates it and prints it exactly once. After the first password change the stored value is stale. If the key is missing from an existing `.env`, the admin stays absent and `/health` reports `degraded` (see [SECRETS.md](SECRETS.md)). |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | Optional | `60` | JWT access-token lifetime in minutes (used by `app/config.py`, `app/services/auth.py`, `app/services/fastapi_users.py`). |
-| `AUTH_COOKIE_SECURE` | Optional | `1` | `Secure` flag on the auth cookies (`app/routers/auth.py:49`; `1`/`true`/`yes`/`on` enables it). Any other value drops the flag. With the flag set the cookies only travel over HTTPS, so a login on a real host over plain HTTP fails; Chromium tolerates it on `http://localhost` (trustworthy origin), Safari does not. Documented in [API.md](API.md) as well. |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | Optional | `60` | JWT access-token lifetime in minutes. Declared in `.env.example`, but the current code uses the module constant `ACCESS_TOKEN_EXPIRE_MINUTES = 60` in `app/config.py` (consumed by `app/services/auth.py` and `app/routers/auth.py`) and does not read the variable. |
+| `REFRESH_TOKEN_EXPIRE_SECONDS` | Optional | `604800` | Max-age of the refresh-token cookie in seconds (`7 * 24 * 3600` in `app/routers/auth.py`). |
+| `AUTH_COOKIE_SECURE` | Optional | `1` | `Secure` flag on the auth cookies (`app/routers/auth.py:50`; `1`/`true`/`yes`/`on` enables it). Any other value drops the flag. With the flag set the cookies only travel over HTTPS, so a login on a real host over plain HTTP fails; Chromium tolerates it on `http://localhost` (trustworthy origin), Safari does not. Documented in [API.md](API.md) as well. |
+| `AUTH_COOKIE_SAMESITE` | Optional | `lax` | `SameSite` attribute of the auth cookies (`app/routers/auth.py`). |
+| `AUTH_COOKIE_DOMAIN` | Optional | *(unset)* | `Domain` attribute of the auth cookies; empty means host-only cookies. |
+| `AUTH_ACCESS_COOKIE_NAME` | Optional | `astronex_access_token` | Name of the access-token cookie. |
+| `AUTH_REFRESH_COOKIE_NAME` | Optional | `astronex_refresh_token` | Name of the refresh-token cookie. |
 | `LOG_LEVEL` | Optional | `INFO` | Log level for the `app`, `uvicorn` and `uvicorn.access` loggers (`app/main.py`). `DEBUG` additionally logs per-request timing lines to stdout. |
 | `API_HOST` | Optional | `0.0.0.0` | Declared in `.env.example` for manual uvicorn runs. The Docker Compose API container hardcodes `--host 0.0.0.0`, so this variable is not consumed there. |
 | `API_PORT` | Optional | `8000` | Declared in `.env.example` for manual uvicorn runs. The Docker Compose API container hardcodes `--port 8000`. |
@@ -36,18 +41,20 @@ Rotation procedures for these values and what a rotation invalidates are documen
 | `API_KEY` | Optional | — | Perplexity API key (`app/services/perplexity.py`). Requests fail at runtime if unset. |
 | `API_BASE_URL` | Optional | `https://api.perplexity.ai/chat/completions` | Declared in `.env.example`. The Perplexity client currently uses a hardcoded URL constant (`PERPLEXITY_API_URL`) and does not read this variable. |
 | `MISTRAL_API_KEY` | Optional | — | Mistral API key, required when `CHAT_PROVIDER=mistral` (`app/services/providers/mistral_client.py`). |
-| `CHAT_PROVIDER` | Optional | `perplexity` | AI provider selection: `perplexity` or `mistral`. Resolution order: DB `app_settings.chat_provider` row → `CHAT_PROVIDER` env var → `perplexity`. Unknown values log a warning and fall back to `perplexity`. |
+| `CHAT_PROVIDER` | Optional | `perplexity` | AI provider selection: `perplexity` or `mistral`. Resolution order: DB `app_settings.chat_provider` row → `CHAT_PROVIDER` env var → `perplexity`. Fail-closed (D-19): an unreadable setting, an unknown value or a missing Mistral SDK yields HTTP `503` (`ProviderUnavailable`) instead of a silent switch to another provider. |
 | `DISABLE_AI` | Optional | `false` | Boolean. When true, AI providers yield a German placeholder text instead of calling external APIs (used by E2E tests). |
 | `BYPASS_CAPTCHA` | Optional | `false` | Boolean. Skips Turnstile captcha validation — intended for Playwright tests only. In a freshly generated `.env`, `DEBUG=true` sets it to `true`; `DEBUG=false` leaves it `false` and then makes real Turnstile keys blocking (without them neither login nor registration is possible). |
 | `MISTRAL_CACHE_TTL` | Optional | `604800` | Mistral response cache TTL in seconds (`7 * 24 * 3600` in code). |
 | `MISTRAL_CACHE_MAXSIZE` | Optional | `256` | Max entries in the Mistral local LRU cache. |
-| `PERPLEXITY_CACHE_BACKEND` | Optional | `local` | Cache backend for provider responses: `local` (in-process LRU) or `redis` (requires `REDIS_URL`). Redis failures degrade to the local fallback. |
+| `PERPLEXITY_CACHE_BACKEND` | Optional | `local` | Cache backend for provider responses: `local` (in-process LRU) or `redis` (requires `VALKEY_URL`). Valkey failures degrade to the local fallback. |
 | `PERPLEXITY_CACHE_TTL` | Optional | `604800` | Perplexity response cache TTL in seconds (code default `7 * 24 * 3600`; `.env.example` sets `86400`). |
 | `PERPLEXITY_CACHE_MAX` | Optional | `256` | Max entries in the Perplexity local LRU cache (`.env.example` sets `10000`). |
-| `PERPLEXITY_CACHE_PREFIX` | Optional | `perplexity` | Redis key prefix for the Perplexity cache namespace. |
-| `REDIS_URL` | Optional | — | Redis connection URL, e.g. `redis://redis:6379/0`. Used for the `redis` cache backend, the auth rate-limit store and the JWT blacklist. Three modes (Phase 49): (1) empty or unset = local mode — rate limits, lockout and blacklist live inside the process and no `503` is produced (dev, tests, single process); (2) set and reachable = Redis carries the counters, the blacklist and the lockout; (3) set but **not** reachable = the auth paths fail closed with `503` + `Retry-After`, while the daily AI budget degrades fail-open with one log line per call. The value is read at **import** time, so a change needs a container restart. Store keys: rate-limit counters use the form `{scope}:{subject}:{date}`, e.g. `login:ip:1.2.3.4:20261119`; the failed-login lockout uses its own pair `auth:fail:{username}` / `auth:lock:{username}`. |
-| `TURNSTILE_SECRET_KEY` | Optional (see note) | — | Cloudflare Turnstile server secret. Placeholder values raise `ValueError` at startup unless `DEBUG=true`. |
+| `PERPLEXITY_CACHE_PREFIX` | Optional | `perplexity` | Store key prefix for the Perplexity cache namespace. |
+| `VALKEY_URL` | Optional | — | Store connection URL, e.g. `redis://valkey:6379/0` (Docker Compose always sets exactly this value for the `api` container). `VALKEY_URL` is the **only** source; there is no fallback to the retired variable of the pre-Valkey stack. Used for the `redis` cache backend, the auth rate-limit store and the JWT blacklist. Three modes: (1) empty or unset = local mode — rate limits, lockout and blacklist live inside the process and no `503` is produced (dev, tests, single process); (2) set and reachable = Valkey carries the counters, the blacklist and the lockout; (3) set but **not** reachable = the auth paths fail closed with `503` + `Retry-After`, while the daily AI budget degrades fail-open with one log line per call. The value is read at **import** time, so a change needs a container restart. Store keys: rate-limit counters use the form `{scope}:{subject}:{date}`, e.g. `login:ip:1.2.3.4:20261119`; the failed-login lockout uses its own pair `auth:fail:{username}` / `auth:lock:{username}`. |
+| `TURNSTILE_SECRET_KEY` | **Required when `DEBUG` is not `true`** | — | Cloudflare Turnstile server secret. An empty value, `changeme`/`change_me`, or a value starting with `replace-with-your-turnstile` or `your-turnstile-secret-key` (the `.env.example` placeholder) raises `ValueError` at startup (`app/main.py`) unless `DEBUG=true`, where it only logs a warning and disables the captcha. |
 | `VITE_TURNSTILE_SITE_KEY` | Optional | — | Turnstile site key passed to the Vite frontend (`import.meta.env.VITE_TURNSTILE_SITE_KEY` in `InvisibleTurnstile.jsx`). |
+| `VITE_ALLOWED_HOSTS` | Optional | `localhost,127.0.0.1` | Comma-separated hosts the Vite dev/preview server accepts (otherwise `403 "Blocked request"`), read by `app/frontend/vite.config.js`. Compose passes it through to the `frontend` container; add local names such as `astro-magister.local` here. |
+| `BASE_URL` | Optional | request base URL | Absolute site URL used for the entries in `/sitemap.xml` (`app/routers/seo.py`). Unset falls back to the request's base URL; an `astro-magister.de` apex is rewritten to `https://www.astro-magister.de`. The scheme must match what nginx actually serves (`http` without mkcert certificates, `https` with them). |
 | `VITE_LOCALE` | Optional | `de` | Flatpickr locale for all four date pickers: `de` (Monday, German month/weekday names), `en` (Sunday, English names), `en-gb` (Monday, English names). Build-time value; missing, empty or unknown falls back to `de`. A change needs `docker/build.sh frontend --force-recreate`. Native `datetime-local`/`date` inputs are not affected. |
 | `TURNSTILE_VERIFY_URL` | Optional | `https://challenges.cloudflare.com/turnstile/v0/siteverify` | Turnstile server-side verification endpoint (`app/services/auth_security.py`). |
 | `LOGIN_RATE_LIMIT_ATTEMPTS` | Optional | `5` | Max login attempts per window per client IP. |
@@ -65,8 +72,8 @@ Rotation procedures for these values and what a rotation invalidates are documen
 | `DB_HOST` | Optional | `localhost` | PostgreSQL host used by SQLAlchemy when `DATABASE_URL` is not set. |
 | `DB_NAME` | Optional | `astronex` | PostgreSQL database name. |
 | `DB_USER` | Optional | `postgres` | PostgreSQL user. |
-| `DB_PASSWORD` | Optional | `postgres` | PostgreSQL password. |
-| `DATABASE_URL` | Optional | — | Full SQLAlchemy override, e.g. `postgresql+psycopg2://postgres:postgres@localhost/astronex`. Docker Compose sets it for the API container and `scripts/docker_init_postgres.sh` requires it. |
+| `DB_PASSWORD` | **Required** unless `DATABASE_URL` is set | — | PostgreSQL password. No default: `app/db/session.py` raises `ValueError` when neither `DATABASE_URL` nor `DB_PASSWORD` is set. The `.env.example` placeholder `CHANGE_ME` aborts startup in **every** mode, `DEBUG` included (`app/config.py:db_password_problem`). `docker/build.sh` generates a 48-hex-character password when it creates a fresh `.env`, and refuses to do so if the Postgres volume already exists (a new password would lock the API out of the existing database). Compose also uses it as `POSTGRES_PASSWORD` for the `db` service. |
+| `DATABASE_URL` | Optional | — | Full SQLAlchemy override, e.g. `postgresql+psycopg2://postgres:<password>@localhost/astronex`. Wins over the `DB_*` variables; a `CHANGE_ME` inside the URL is rejected at startup like the `DB_PASSWORD` placeholder. Docker Compose builds it for the API container from `DB_USER`/`DB_PASSWORD`/`DB_NAME` (host `db`), and `scripts/docker_init_postgres.sh` requires it. |
 | `DB_WAIT_TIMEOUT_SECONDS` | Optional | `120` | Seconds the DB init script waits for PostgreSQL to become reachable (Docker Compose sets `180`). |
 | `SEED_USERS` | Optional | `1` | When `1`, imports users/profiles/persons/tokens from `~/.astronex/users.db` (Docker Compose sets `0`). |
 | `SEED_LOCATIONS` | Optional | `1` | When `1`, imports locations from `astronex/db/local.db` on first start. |
@@ -74,12 +81,15 @@ Rotation procedures for these values and what a rotation invalidates are documen
 | `FORCE_MIGRATIONS` | Optional | `0` | When `1`, runs migrations even on non-empty tables. |
 | `SEED_E2E_USER` | Optional | `0` | When `1`, creates the `e2e-test-user` poweruser account on startup. |
 | `ASTRONEX_HOME` | Optional | `~/.astronex` | Writable home directory for user DBs and charts (`scripts/docker_init_postgres.sh`, `scripts/migrate_users_sqlite_to_sqlalchemy.py`). |
+| `ASTRONEX_FRESH_MARKER` | Optional | `/tmp/astronex-db-fresh` | Path of the fresh-database marker written by `scripts/docker_init_postgres.sh` and claimed by the API during the admin bootstrap (`app/services/db_init.py`). Read from the process environment only. Compose sets it explicitly to the same path on the `api` container's `/tmp` tmpfs. |
+| `ASTRONEX_BOOTSTRAP_REPORT` | Optional | `/tmp/astronex-bootstrap-report` | Path of the cross-worker bootstrap report that `/health` reads (`app/services/db_init.py`). Read from the process environment only. |
 | `CORS_ORIGINS` | Optional | *(empty)* | Comma-separated allow-list for CORS. When unset, no origins are allowed and `allow_credentials` is disabled (`app/main.py`). |
-| `TRUSTED_PROXIES` | Optional | `<NETWORK_IP_PREFIX>.15` (Vorgabe `172.28.0.15`) | Comma-separated IPs trusted to set `X-Real-IP` (default is the Nginx container IP in the compose network; Docker Compose sets it to `<NETWORK_IP_PREFIX>.15` from the `.env`). `X-Forwarded-For` is only logged and never decides a rate limit, lockout or audit entry. Connections outside the compose network count with their direct peer IP — headers are ignored. |
+| `TRUSTED_PROXIES` | Optional | `<NETWORK_IP_PREFIX>.15` (default `172.28.0.15`) | Comma-separated IPs trusted to set `X-Real-IP` (default is the Nginx container IP in the compose network; Docker Compose sets it to `<NETWORK_IP_PREFIX>.15` from the `.env`). `X-Forwarded-For` is only logged and never decides a rate limit, lockout or audit entry. Connections outside the compose network count with their direct peer IP — headers are ignored. |
 | `NETWORK_NAME` | Optional | `astronex_internal` | Name of the bridge network the Compose stack uses (`docker/docker-compose.yml`). |
 | `NETWORK_SUBNET` | Optional | `172.28.0.0/16` | Subnet of the Compose network. Change it when the range is already taken on the host (e.g. `10.99.0.0/24`). |
 | `NETWORK_IP_PREFIX` | Optional | first three octets of `NETWORK_SUBNET` | Address block for the static container IPs `.10`–`.15`. If unset, `docker/build.sh`, `docker/start.sh` and `docker/update.sh` derive it from `NETWORK_SUBNET` and validate it. |
 | `LETSENCRYPT_DOMAINS` | Optional | — | Comma-separated domains for Let's Encrypt certificates, e.g. `yourdomain.com,www.yourdomain.com`. |
+| `LETSENCRYPT_DOMAIN` | Optional | — | Legacy single-domain name; `docker/nginx-entrypoint.sh` only reads it as a fallback when `LETSENCRYPT_DOMAINS` is empty. |
 | `LETSENCRYPT_EMAIL` | Optional | — | Email used for Let's Encrypt registration and renewal. |
 | `LETSENCRYPT_STAGING` | Optional | `0` | `1` uses the Let's Encrypt staging environment (set to `0` for production). |
 | `NGINX_SERVER_NAME` | Optional | `_` | Nginx `server_name` for the rendered config; falls back to `LETSENCRYPT_DOMAINS`. |
@@ -88,6 +98,14 @@ Rotation procedures for these values and what a rotation invalidates are documen
 | `DEV_HTTPS_HOSTS` | Optional | `localhost` | Hosts used for local mkcert HTTPS in dev mode (`DEBUG=true`). |
 | `DEV_SSL_CERT_PATH` | Optional | `/etc/nginx/dev-certs/localhost.local.pem` | mkcert certificate path inside the Nginx container. |
 | `DEV_SSL_KEY_PATH` | Optional | `/etc/nginx/dev-certs/localhost.local-key.pem` | mkcert key path inside the Nginx container. |
+
+### Pinned API stack
+
+`requirements.lock.txt` pins the API dependencies and `docker/api.Dockerfile` installs exactly that
+file, so the image carries **FastAPI 0.165.0**, **Pydantic 2.14.4**, **pydantic-core 2.50.5** and
+**starlette 1.10.0** (uvicorn 0.55.0 completes the set). These four belong together: they are upgraded
+only as one set, by regenerating the lock and rebuilding the `api` image — a container that runs a
+mixture of the old and the new set is not a supported state.
 
 ### Operator notes: client IP resolution behind the proxy
 
@@ -125,23 +143,44 @@ interactive challenge when the widget mode of the Turnstile site key is `Managed
 fallback and shows the instruction, but Cloudflare renders no interactive widget, so the text sits
 above an empty area. That is a pure dashboard setting — no deploy and no code change.
 
-### Operator notes: Redis failure behaviour (fail-closed auth)
+### One-time loss when moving from Redis to Valkey
 
-With `REDIS_URL` set, the API treats an unreachable Redis as an outage instead of silently falling
-back to process-local counters (Phase 49 — the fallback that this document used to promise is gone).
+The store runs as **Valkey 9.2.1** on a **fresh** volume since this change; the previous data
+directory was deliberately not carried over. The pre-Valkey volume `docker_redis_data` must not be re-attached
+— its files carry `REDIS0012`, and Valkey 9.2.1 rejects foreign RDB versions 12–79 with the default
+`rdb-version-check strict`, so the container would never become healthy and the API (which waits for
+that healthcheck) would never start. Measured on 2026-12-01, the old store held **0 keys** (`DBSIZE` 0,
+empty keyspace), so nothing was lost in this move. What such a move *can* cost is the JWT blacklist:
+access tokens revoked before the switch are no longer listed and become valid again until they expire
+(`60` minutes — the module constant `ACCESS_TOKEN_EXPIRE_MINUTES` in `app/config.py`, not an
+environment variable). Refresh-token revocation is not affected: it lives in the `refresh_tokens`
+table in PostgreSQL, not in the store. The old volume itself is left untouched and is not mounted anywhere;
+deleting it stays a deliberate, separate `docker volume rm`, not part of this change. The retired
+store container of the pre-Valkey stack still holds the static store address `.11` and must be stopped
+before the first start of the new service set; the measured order and the reason (a `compose up`
+without `--remove-orphans`) are in
+[DEPLOYMENT.md](DEPLOYMENT.md#upgrading-an-existing-installation-to-the-valkey-store). The retired
+store-URL variable of the pre-Valkey stack can be deleted from the operator `.env`: compose passes that
+file into the `api` container (`env_file: ../.env`), but no code path reads the old name any more.
+
+### Operator notes: Valkey failure behaviour (fail-closed auth)
+
+With `VALKEY_URL` set, the API treats an unreachable store as an outage instead of silently falling
+back to process-local counters (an earlier version of this document promised such a fallback; it no
+longer exists).
 `scripts/check-auth-resilience.sh` measures the behaviour live: it stops and restarts only the
-`redis` service, leaves the API running, and creates and removes its own throwaway user.
+`valkey` service, leaves the API running, and creates and removes its own throwaway user.
 
-- **Fail-closed, no silent weakening.** While Redis is unreachable, `POST /api/auth/login`,
+- **Fail-closed, no silent weakening.** While the store is unreachable, `POST /api/auth/login`,
   `/api/auth/register`, `/api/auth/refresh`, `/api/auth/logout` and every route behind
   `require_authenticated_user` answer `503` with `Retry-After: <seconds>` (at least `1`). The
   message is fixed (`Authentifizierung ist vorübergehend nicht verfügbar`) and names no
-  infrastructure — no Redis host, no port, no exception text.
+  infrastructure — no store host, no port, no exception text.
 - **Optional-auth public reads fail closed as well.** Five read routes accept an optional session:
   `GET /api/wiki/entries`, `GET /api/wiki/by-slug/{slug}`, `GET /api/wiki/entries/{id}`,
   `GET /api/wiki/{category_slug}/{entry_slug}` and `GET /api/wiki/page-entries`. A request that
-  carries a session (access cookie or bearer token) is checked against the JWT blacklist; while
-  Redis is unreachable it answers `503` with `Retry-After` and the fixed message
+  carries a session (access cookie or bearer token) is checked against the JWT blacklist; while the
+  store is unreachable it answers `503` with `Retry-After` and the fixed message
   `Authentifizierung ist vorübergehend nicht verfügbar`. An anonymous request to the same URL
   still answers `200` — it has nothing to check. This is the deliberate fail-closed decision
   (variant A, 2026-11-20), not a bug: the alternative would be a silent degradation to the
@@ -155,38 +194,66 @@ back to process-local counters (Phase 49 — the fallback that this document use
 - **The AI budget degrades visibly.** A degraded call writes exactly one
   WARNING `ai_rate_limit_degraded reason=redis_unavailable scope=<scope> user=<id>` per call and is
   **not** counted. There is no local counter fallback in the configured mode, so the quota does not
-  silently shrink or grow while Redis is down.
+  silently shrink or grow while the store is down.
 - **Time budget.** 250 ms connect timeout, 500 ms read timeout, 2 s circuit breaker per worker.
   Each worker logs the transition once: WARNING `auth_store_unavailable` when the breaker opens,
   INFO `auth_store_recovered` when it closes. Limit: with several workers (the compose default when
   `DEBUG` is off) the recovery can look mixed for up to about 2 s — the live check therefore polls
   instead of trusting a single request.
-- **Local mode is not an outage.** An empty `REDIS_URL` means rate limits, lockout and blacklist
+- **Local mode is not an outage.** An empty `VALKEY_URL` means rate limits, lockout and blacklist
   live inside the process and no `503` is produced. That mode is meant for development and tests,
   not for a multi-worker deployment.
 - **Limit of `/auth/logout-refresh`.** It has no auth dependency, stays reachable (`200`) during an
   outage and clears the cookies, but it does **not** invalidate the access token — that token stays
   valid until it expires. Only `/auth/logout` writes the blacklist and therefore answers `503`.
-- **No cleanup of old keys.** Keys written before this phase (`auth:rate:*`, `ai:<date>:*`) expire
-  through their TTL. A `FLUSHDB` would also wipe the JWT blacklist and the provider cache, so it is
+- **No cleanup of old keys.** Keys written before the fail-closed store was introduced (`auth:rate:*`,
+  `ai:<date>:*`) expire through their TTL. A `FLUSHDB` would also wipe the JWT blacklist and the provider cache, so it is
   deliberately not part of the migration.
 
 Do **not** read the local mode as an outage fallback in production, and do **not** expect
-`REDIS_URL` to change at runtime: like the rate-limit numbers it is read when the module is
+`VALKEY_URL` to change at runtime: like the rate-limit numbers it is read when the module is
 imported, so a change needs a container restart.
 
 ### Docker-only environment variables
 
-These are set inside `docker/docker-compose.yml` (mostly not meant to be edited via `.env`):
+These are set inside `docker/docker-compose.yml`. Values in the `environment` block override the
+same key from `.env` for the respective container, so the hardcoded ones below cannot be changed via
+`.env`:
 
-| Variable | Value | Description |
-|----------|-------|-------------|
-| `PYTHONPATH` | `/workspace` | Python import path in the API container. |
-| `PYTHONUNBUFFERED` | `1` | Unbuffered Python output. |
-| `WATCHFILES_FORCE_POLLING` | `true` | Forces watchfiles polling for uvicorn reload under Docker. |
-| `CHOKIDAR_USEPOLLING` | `true` | Forces chokidar polling for the Vite dev server under Docker. |
-| `VITE_PROXY_TARGET` | `http://api:8000` | API upstream used by the Vite dev/preview proxy inside Docker. |
-| `VITE_TURNSTILE_SITE_KEY` | `${VITE_TURNSTILE_SITE_KEY:-}` | Pass-through of the Turnstile site key to the frontend. |
+| Variable | Service | Value | Description |
+|----------|---------|-------|-------------|
+| `DB_HOST` | `api` | `db` | Compose service name of PostgreSQL. |
+| `DATABASE_URL` | `api` | `postgresql+psycopg2://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}` | Built from the `.env` DB values. |
+| `VALKEY_URL` | `api` | `redis://valkey:6379/0` | Always set in Docker, so the stack runs in the Valkey-backed (fail-closed) auth mode. |
+| `DB_WAIT_TIMEOUT_SECONDS` | `api` | `180` | Wait time of the DB init script. |
+| `TRUSTED_PROXIES` | `api` | `${TRUSTED_PROXIES:-${NETWORK_IP_PREFIX:-172.28.0}.15}` | Follows the nginx container IP unless set explicitly in `.env`. |
+| `SEED_USERS` / `SEED_LOCATIONS` | `api` | `0` / `1` | No legacy user import; location import on first start. |
+| `MIGRATE_IF_EMPTY_ONLY` / `FORCE_MIGRATIONS` | `api` | `1` / `0` | Seed only empty tables. |
+| `SEED_E2E_USER` | `api` | `${SEED_E2E_USER:-0}` | Pass-through from `.env`. |
+| `BYPASS_CAPTCHA` | `api` | `${BYPASS_CAPTCHA:-false}` | Pass-through from `.env`. |
+| `ASTRONEX_FRESH_MARKER` | `api` | `/tmp/astronex-db-fresh` | Fresh-DB marker on the `/tmp` tmpfs (the root filesystem is read-only). |
+| `PYTHONPATH` | `api` | `/workspace` | Python import path in the API container. |
+| `PYTHONUNBUFFERED` | `api` | `1` | Unbuffered Python output. |
+| `WATCHFILES_FORCE_POLLING` | `api` | `true` | Forces watchfiles polling for uvicorn reload under Docker. |
+| `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | `db` | `${DB_NAME}` / `${DB_USER}` / `${DB_PASSWORD}` | PostgreSQL image initialisation, interpolated from `.env`. |
+| `DEBUG` | `frontend`, `nginx` | `${DEBUG:-false}` | Selects dev vs. production start branch. |
+| `CHOKIDAR_USEPOLLING` | `frontend` | `true` | Forces chokidar polling for the Vite dev server under Docker. |
+| `VITE_PROXY_TARGET` | `frontend` | `http://api:8000` | API upstream used by the Vite dev/preview proxy inside Docker. |
+| `VITE_TURNSTILE_SITE_KEY` | `frontend` | `${VITE_TURNSTILE_SITE_KEY:-}` | Pass-through of the Turnstile site key to the frontend. |
+| `VITE_ALLOWED_HOSTS` | `frontend` | `${VITE_ALLOWED_HOSTS:-}` | Pass-through of the Vite host allow-list. |
+| `DEV_*`, `LETSENCRYPT_*`, `NGINX_*` | `nginx` | `${VAR:-}` (`LETSENCRYPT_STAGING` defaults to `0`) | Pass-through of the nginx entrypoint settings listed in the table above. |
+
+### Shell-only variables for the helper scripts
+
+These are read from the calling shell by `docker/compose-project.sh` (sourced by `docker/build.sh`,
+`docker/start.sh`, `docker/stop.sh` and `docker/update.sh`) **before** `.env` is involved, so set
+them on the command line, e.g. `ASTRONEX_PROJECT_NAME=uat docker/build.sh`:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `ASTRONEX_PROJECT_NAME` | `astronex` | Compose project name; must match `^[a-z0-9][a-z0-9_-]*$`. Container names (`<name>-api`, …) are derived from it. A non-default name gives a second, fully separate stack with its own network (`<name>_internal`, unless `NETWORK_NAME` is set in the shell) and its own volumes. See `docker/README.md`. |
+| `ASTRONEX_VOLUME_PREFIX` | `docker` for the default project, otherwise the project name | Prefix of the named volumes (`<prefix>_postgres_data`, `<prefix>_valkey_data`, `<prefix>_letsencrypt_data`, `<prefix>_certbot_webroot`). The historical `docker_*` names stay for the default project so existing installations keep their data. |
+| `ENV_SETUP_VOLUME_NAME` | `<prefix>_postgres_data` | Volume checked by the first-run `.env` generation (`docker/env-setup.sh`); if it exists, no new `.env` is generated. |
 
 ## Config file format
 
@@ -206,8 +273,10 @@ real URL at runtime from `DATABASE_URL`. Migration revisions are timestamped via
 
 ### `app/frontend/vite.config.js`
 
-No config file is required beyond the `.env` variables `VITE_PROXY_TARGET`
-(default `http://localhost:8000`) and `VITE_ALLOWED_HOSTS` (default `localhost,127.0.0.1`).
+No config file is required beyond the process environment variables `VITE_PROXY_TARGET`
+(default `http://localhost:8000`) and `VITE_ALLOWED_HOSTS` (default `localhost,127.0.0.1`). The config
+reads both from `process.env`, not from the `.env` file; in Docker, Compose sets `VITE_PROXY_TARGET`
+and passes `VITE_ALLOWED_HOSTS` through from `.env` via interpolation.
 The dev server runs on port `5173` (the `preview` block sets no port, so `vite preview` uses Vite's
 default `4173`; the container command passes `--port 5173` explicitly) and proxies a single API
 entry `^/api/` to the target,
@@ -232,11 +301,17 @@ port `9000` and rebuilds on `POST /build` (`npm ci` + `npm run build`).
 
 Settings that fail at startup when missing or invalid:
 
-- **`.env` file must exist** — `app/main.py` raises `RuntimeError` if the file is absent.
-- **`SECRET_KEY`** — must be at least 32 characters; `app/config.py` raises `ValueError` if shorter
-  and `DEBUG` is not `true`.
-- **`TURNSTILE_SECRET_KEY`** — a placeholder value raises `ValueError` at startup in `app/main.py`
-  unless `DEBUG=true` (dev mode logs a warning and disables captcha).
+- **`.env` file must exist** — `app/main.py` raises `RuntimeError` if the file is absent (the
+  message points to `docker/build.sh`, which creates it on a fresh checkout).
+- **`SECRET_KEY`** — must not be a placeholder and must be at least 32 characters; `app/config.py`
+  raises `ValueError` otherwise unless `DEBUG` is `true`.
+- **`DB_PASSWORD` / `DATABASE_URL`** — one of them must be set (`app/db/session.py` raises
+  `ValueError`), and the placeholder `CHANGE_ME` in either aborts startup in every mode, `DEBUG`
+  included (`app/config.py`).
+- **`TURNSTILE_SECRET_KEY`** — an empty or placeholder value raises `ValueError` at startup in
+  `app/main.py` unless `DEBUG=true` (dev mode logs a warning and disables captcha).
+- **`ADMIN_PASSWORD`** — not a startup failure, but on a fresh database without it no `admin`
+  account is created and `/health` reports `degraded` (see [SECRETS.md](SECRETS.md)).
 - **`DATABASE_URL`** — required by `scripts/docker_init_postgres.sh` (`:?` expansion fails the
   script if unset); Docker Compose always provides it for the API container.
 
@@ -250,11 +325,15 @@ Defaults not already listed in the environment-variable table above:
 | Setting | Default | Where defined |
 |---------|---------|---------------|
 | Swiss Ephemeris search path | `SWISS_EPHE_PATH` → `astronex/resources` → `resources` → repo root | `app/config.py:init_swisseph_path()` |
-| Nginx rate-limit zone `api` | `10r/s`, `burst=50`, `nodelay` (derived from the measured 1-s peak of API requests per client — 24 req/s → 2× = 48, rounded to 50, min 40, cap 50 — `nodelay` retained). Gilt auch für `/api/health` — es gibt genau **eine** Zone | `docker/nginx.conf`, `docker/nginx.https.conf.template`, `docker/nginx.http.conf.template` |
+| Nginx rate-limit zone `api` | `10r/s`, `burst=50`, `nodelay` (derived from the measured 1-s peak of API requests per client — 24 req/s → 2× = 48, rounded to 50, min 40, cap 50 — `nodelay` retained). Also applies to `/api/health` — there is exactly **one** zone | `docker/nginx.conf`, `docker/nginx.https.conf.template`, `docker/nginx.http.conf.template` |
 | Nginx `client_max_body_size` | `20m` | `docker/nginx.https.conf.template`, `docker/nginx.http.conf.template` |
 | Nginx TLS versions | `TLSv1.2 TLSv1.3` | `docker/nginx.https.conf.template` |
 | Nginx HSTS | `max-age=31536000; includeSubDomains` | `docker/nginx.https.conf.template` |
-| Docker Compose network | `astronex_internal`, subnet `172.28.0.0/16` (both via `NETWORK_NAME` / `NETWORK_SUBNET` übersteuerbar) | `docker/docker-compose.yml` |
+| Docker Compose network | `astronex_internal`, subnet `172.28.0.0/16` (both overridable via `NETWORK_NAME` / `NETWORK_SUBNET`) | `docker/docker-compose.yml` |
+| Named volumes | `docker_postgres_data`, `docker_valkey_data`, `docker_letsencrypt_data`, `docker_certbot_webroot` | `docker/docker-compose.yml`, `docker/compose-project.sh` |
+| Auth cookie names / `SameSite` | `astronex_access_token`, `astronex_refresh_token` / `lax` | `app/routers/auth.py` |
+| Refresh-cookie max-age | `604800` s (7 days) | `app/routers/auth.py` |
+| Fresh-DB marker / bootstrap report | `/tmp/astronex-db-fresh` / `/tmp/astronex-bootstrap-report` | `app/services/db_init.py`, `scripts/docker_init_postgres.sh` |
 | Host DB port mapping | `5433:5432` | `docker/docker-compose.yml` |
 | Vite dev/preview port | `5173` | `app/frontend/vite.config.js` |
 | Wiki build server port | `9000` (container-internal) | `docker/wiki-build-server.js` |
@@ -292,25 +371,35 @@ through variables in the single `.env` file:
 The `api` service reads `../.env` via `env_file`; `db`, `frontend` and `nginx` receive only an
 explicit `environment` allowlist of the values they actually read (so no service except `api` gets the
 complete secret set). Compose interpolation (`${VAR}`) resolves against the
-same file. The stack (`docker/docker-compose.yml`, project name `astronex`) consists of:
+same file. The stack (`docker/docker-compose.yml`, project name `${ASTRONEX_PROJECT_NAME:-astronex}`,
+containers named `<project>-<service>`) consists of:
 
-- `db` — `postgres:16-alpine`, static IP `<NETWORK_IP_PREFIX>.10` (default `172.28.0.10`), host port `5433`
-- `redis` — `redis:7-alpine`, static IP `…​.11`, append-only persistence
-- `api` — built from `docker/api.Dockerfile`, static IP `…​.12`, health check against
-  `http://localhost:8000/health`, runs `scripts/docker_init_postgres.sh` before uvicorn
+- `db` — `postgres:18.7-alpine`, static IP `<NETWORK_IP_PREFIX>.10` (default `172.28.0.10`), host port
+  `5433`, data volume mounted at `/var/lib/postgresql`
+- `valkey` — `valkey/valkey:9.2.1-alpine`, static IP `…​.11`, append-only persistence
+- `api` — built from `docker/api.Dockerfile` (image `astronex-api:dev`), static IP `…​.12`, health
+  check against `http://localhost:8000/health`, runs `scripts/docker_init_postgres.sh` before
+  uvicorn; read-only root filesystem with tmpfs mounts for `/tmp`, `/run`, `/var/tmp`,
+  `/home/app/.astronex` and `/home/app/.cache`, all capabilities dropped
 - `frontend` — `node:24-alpine`, static IP `…​.13`, Vite dev or preview server on `5173`
 - `wiki-builder` — `node:24-alpine`, static IP `…​.14`, build server on port `9000`
-- `nginx` — built from `docker/nginx.Dockerfile` (`alpine:3.24` + certbot + curl),
-  static IP `…​.15`, exposes ports `80` and `443`
+- `nginx` — built from `docker/nginx.Dockerfile` (`alpine:3.24` + certbot + curl, image
+  `astronex-nginx:letsencrypt`), static IP `…​.15`, exposes ports `80` and `443`, mounts
+  `docker/certs` read-only as `/etc/nginx/dev-certs`
+
+All six services run with `no-new-privileges`.
 
 Network name, subnet and IP block come from `NETWORK_NAME` / `NETWORK_SUBNET` / `NETWORK_IP_PREFIX`
 in the `.env`; the defaults are `astronex_internal`, `172.28.0.0/16` and `172.28.0`.
 
-The helper scripts `docker/build.sh`, `docker/start.sh`, `docker/stop.sh`, `docker/restart.sh`
-and `docker/update.sh` all wrap `docker compose --project-name astronex --env-file ../.env`;
-`build.sh`, `start.sh` and `update.sh` additionally source `docker/compose-network-env.sh`, which
-derives `NETWORK_IP_PREFIX` from `NETWORK_SUBNET` (if not set) and validates that the static IPs
-lie inside the subnet.
+The helper scripts `docker/build.sh`, `docker/start.sh`, `docker/stop.sh` and `docker/update.sh`
+all wrap `docker compose --project-name "${ASTRONEX_PROJECT_NAME}" --env-file <repo>/.env -f
+docker/docker-compose.yml` (project name from `docker/compose-project.sh`); `docker/restart.sh`
+calls `stop.sh` and then `start.sh`. `build.sh`, `start.sh` and `update.sh` additionally source
+`docker/compose-network-env.sh`, which derives `NETWORK_IP_PREFIX` from `NETWORK_SUBNET` (if not
+set) and validates that the static IPs lie inside the subnet. On a fresh checkout `build.sh`,
+`start.sh` and `update.sh` (via `docker/env-setup.sh`) generate `.env` from `.env.example` with mode `600`, fresh `SECRET_KEY`,
+`DB_PASSWORD` and `ADMIN_PASSWORD` values and the chosen `DEBUG`/`BYPASS_CAPTCHA` pair.
 
 ### Nginx routing
 

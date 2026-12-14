@@ -4,7 +4,7 @@ import json
 import logging
 from app.services.ephemeris import julday, calc_ut, houses
 
-from app.routers._sse_utils import missing_chart_data_event
+from app.routers._sse_utils import missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 from app import config as app_config
 from app.schemas.datetime_models import DateTimeRequest
@@ -25,9 +25,7 @@ from app.schemas.interpretations import InterpretationCreate, MessageCreate as I
 from app.static.aspect_names import get_aspect_english_by_index
 from app.services import prompts
 from app.static.zodiac_names import get_zodiac_name
-import astronex.chart as chart_module
-from astronex.chart import Chart
-from astronex.config import ORBS as CONFIG_ORBS
+from app.services.astro_env import Chart, ensure_orbs, planames
 from pytz import timezone as pytz_timezone
 try:
     from timezonefinder import TimezoneFinder
@@ -139,10 +137,7 @@ def _build_horoscope_response_data(request: DateTimeRequest) -> dict:
             'sign_degree': sign_deg,
         })
 
-    if not getattr(chart_module, 'orbs', None):
-        chart_module.orbs.extend([
-            CONFIG_ORBS['lum'], CONFIG_ORBS['normal'], CONFIG_ORBS['short'], CONFIG_ORBS['far'], CONFIG_ORBS['useless']
-        ])
+    ensure_orbs()
 
     chart = Chart()
     chart.planets = [p['longitude'] for p in planet_list]
@@ -161,7 +156,6 @@ def _build_horoscope_response_data(request: DateTimeRequest) -> dict:
                 raw_aspects.append({"p1": i, "p2": j, "a": a, "f1": None, "f2": None, "gw": False})
 
     aspects = []
-    planames = getattr(chart_module, 'planames', None)
     for asp in raw_aspects:
         p1 = asp.get('p1')
         p2 = asp.get('p2')
@@ -588,7 +582,7 @@ async def get_horoscope_stream(payload: DateTimeRequest, request: Request):
                 logger.exception("Failed to save interpretation after horoscope stream")
         except Exception as exc:
             logger.exception("Error streaming /horoscope/stream")
-            yield _sse_event("error", {"detail": str(exc)})
+            yield stream_error_event(exc)
 
     return StreamingResponse(
         event_stream(),

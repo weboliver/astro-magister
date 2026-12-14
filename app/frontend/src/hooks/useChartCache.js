@@ -31,6 +31,9 @@ export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
   const chartCacheRef = useRef(_chartCache)
   const graphicAbortRef = useRef(null)
   const activeChartCacheKeyRef = useRef(null)
+  // Cache key of the newest *started* request. This is the live state the stale guard compares
+  // against after the `await` (62.1-A4-01); it is not the key of the displayed chart.
+  const latestRequestKeyRef = useRef(null)
   const imageUrlRef = useRef(null)
 
   // ---------------------------------------------------------------------------
@@ -116,7 +119,11 @@ export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
 
     try {
       const size = computeGraphicSize()
+      // 62.1-A4-01: The key of THIS request is frozen before the fetch. After the `await` it is
+      // compared against the live `latestRequestKeyRef`; recomputing it from the same arguments
+      // (the old code) could never change and made the stale guard a tautology.
       const cacheKey = computeCacheKey(payload, size)
+      latestRequestKeyRef.current = cacheKey
 
       // Cache hit
       const cached = chartCacheRef.current.get(cacheKey)
@@ -146,20 +153,23 @@ export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
       const blob = await graphicResp.blob()
       chartCacheRef.current.set(cacheKey, { blob })
 
-      // Only display if the request still matches current state (stale guard)
-      const currentKey = computeCacheKey(payload, size)
-      if (currentKey === cacheKey) {
-        console.debug('[useChartCache] fetchGraphic display', { cacheKey })
-        displayChartBlob(blob)
-        activeChartCacheKeyRef.current = cacheKey
-      } else {
+      // 62.1-A4-01: Only display if this request is still the newest one. A newer
+      // `fetchGraphic()` has overwritten the live key in the meantime, so its late predecessor is
+      // dropped here — the guard is a real comparison now, not a recomputation of its own key.
+      if (latestRequestKeyRef.current !== cacheKey) {
         console.debug('[useChartCache] fetchGraphic dropped display (stale)', {
           cacheKey,
-          currentKey,
+          currentKey: latestRequestKeyRef.current,
         })
+        return
       }
 
-      graphicAbortRef.current = null
+      console.debug('[useChartCache] fetchGraphic display', { cacheKey })
+      displayChartBlob(blob)
+      activeChartCacheKeyRef.current = cacheKey
+
+      // Never clear a successor's controller: only our own abort handle belongs to this call.
+      if (graphicAbortRef.current === controller) graphicAbortRef.current = null
     } catch (err) {
       if (err.name === 'AbortError') {
         console.debug('[useChartCache] fetchGraphic aborted')
@@ -181,6 +191,7 @@ export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
     setChartImage(null)
     setImageError('')
     activeChartCacheKeyRef.current = null
+    latestRequestKeyRef.current = null
     imageUrlRef.current = null
     revokeObjectUrlLater(previousUrl)
   }, [revokeObjectUrlLater])

@@ -32,39 +32,10 @@ function setLastRefreshAt(timestamp = Date.now()){
   }
 }
 
-function decodeBase64Url(value){
-  try{
-    const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
-    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=')
-    return atob(padded)
-  }catch(_){
-    return null
-  }
-}
-
-function getTokenExpiry(token){
-  if (!token) return null
-  const parts = token.split('.')
-  if (parts.length < 2) return null
-  const payloadText = decodeBase64Url(parts[1])
-  if (!payloadText) return null
-  try{
-    const payload = JSON.parse(payloadText)
-    return typeof payload.exp === 'number' ? payload.exp * 1000 : null
-  }catch(_){
-    return null
-  }
-}
-
-function shouldRefreshBeforeRequest(){
-  return false
-}
-
 function shouldRefreshFromActivity(){
   if (typeof window === 'undefined') return false
   if (!window.localStorage.getItem(SESSION_USERNAME_KEY)) return false
-  if (Date.now() - lastRefreshAt >= SESSION_ACTIVITY_REFRESH_INTERVAL_MS) return true
-  return shouldRefreshBeforeRequest()
+  return Date.now() - lastRefreshAt >= SESSION_ACTIVITY_REFRESH_INTERVAL_MS
 }
 
 export function storeAuthTokens(data){
@@ -100,11 +71,6 @@ export async function refreshSessionForActivity(){
   if (now - lastActivityRefreshAttemptAt < SESSION_ACTIVITY_DEBOUNCE_MS) return false
   if (!shouldRefreshFromActivity()) return false
   lastActivityRefreshAttemptAt = now
-  return refreshAccessToken()
-}
-
-async function ensureFreshAccessToken(){
-  if (!shouldRefreshBeforeRequest()) return true
   return refreshAccessToken()
 }
 

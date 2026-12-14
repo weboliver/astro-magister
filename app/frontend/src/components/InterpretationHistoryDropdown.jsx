@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react'
 import { useInterpretations } from '../hooks/useInterpretations'
+import { COMPOSER_TEXT } from '../utils/streamErrors'
 
 /**
  * InterpretationHistoryDropdown - Dropdown for selecting a past interpretation session above the optional question textarea
@@ -12,6 +13,7 @@ import { useInterpretations } from '../hooks/useInterpretations'
  * @param {number} [props.refreshToken] - Increment to trigger a list refresh (e.g. after a new session was saved)
  * @param {boolean} [props.yearOnly=false] - If true, only display year in date format
  * @param {number} [props.selectedInterpretationId] - Pre-selected interpretation ID
+ * @param {boolean} [props.locked=false] - Sperrt Select und „Auswertung anzeigen“ und zeigt den Grund (D-18)
  * @returns {JSX.Element|null} Rendered dropdown, or null if no interpretations exist
  */
 export default function InterpretationHistoryDropdown({
@@ -22,6 +24,7 @@ export default function InterpretationHistoryDropdown({
   refreshToken,
   yearOnly = false,
   selectedInterpretationId,
+  locked = false,
 }) {
   const { interpretations, loadingList, listInterpretations, loadInterpretation } = useInterpretations()
   const [selectedId, setSelectedId] = useState('')
@@ -116,8 +119,10 @@ export default function InterpretationHistoryDropdown({
           border: '1px solid #ccc',
           color: selectedId ? '#1a2a3a' : '#888',
           minWidth: 0,
+          maxWidth: '100%',
         }}
-        disabled={loadingList}
+        disabled={loadingList || locked}
+        aria-describedby={locked ? 'interp-history-lock' : undefined}
       >
         <option value="">
           {loadingList ? 'Lade…' : '— Frühere Auswertung wählen —'}
@@ -130,11 +135,11 @@ export default function InterpretationHistoryDropdown({
       </select>
       <button
         onClick={handleLoad}
-        disabled={!selectedId || loading}
+        disabled={!selectedId || loading || locked}
         style={{
           fontSize: 12,
           padding: '4px 10px',
-          cursor: selectedId && !loading ? 'pointer' : 'default',
+          cursor: selectedId && !loading && !locked ? 'pointer' : 'default',
           borderRadius: 4,
           border: '1px solid #b0c4de',
           background: selectedId ? '#e8f0fe' : '#f0f0f0',
@@ -146,6 +151,23 @@ export default function InterpretationHistoryDropdown({
         {loading ? 'Lade…' : 'Auswertung anzeigen'}
       </button>
       </div>
+      {/* D-18/62.1-D-11: Grund der Sperre, direkt unter der Select-Zeile. Die Zeile steht ab hier
+          **immer** im DOM (der Leerzustand-`return` oben bleibt die einzige Ausnahme: ohne
+          Einträge gibt es nichts zu sperren). Sie behält ihre Höhe — nur die Sichtbarkeit wechselt
+          über `data-visible`; ein ein-/ausgehängtes Element verschob das Dokument bei jedem Senden
+          um die Umbruchhöhe des Satzes (46 px bei Desktop-Spaltenbreite). `aria-hidden` im freien
+          Zustand, weil der Text die Sperre erklärt und nicht als stehender Inhalt vorgelesen
+          werden soll; `aria-describedby` am `<select>` bleibt an `locked` gebunden. Keine zweite
+          Live-Region. */}
+      <p
+        className="interp-history-lock"
+        id="interp-history-lock"
+        data-testid="interp-history-lock"
+        data-visible={locked ? 'true' : 'false'}
+        aria-hidden={locked ? undefined : 'true'}
+      >
+        {COMPOSER_TEXT.historyLock}
+      </p>
     </div>
   )
 }

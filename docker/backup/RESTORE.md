@@ -313,7 +313,7 @@ psql -h $DB_HOST -p $DB_PORT -U $DB_USER -d postgres
 
 **Notes:**
 - Test restore completed successfully to Docker container
-- Used Docker's pg_restore for version matching (PostgreSQL 16)
+- Used Docker's pg_restore for version matching (PostgreSQL 16 at the time of that restore; the stack is on 18.7 since Phase 57)
 - Backup script now uses `docker exec astronex-db pg_dump` to ensure version match
 
 ---

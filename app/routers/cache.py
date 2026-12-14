@@ -34,7 +34,7 @@ def _get_provider_caches():
 
 
 def _cache_metadata() -> Dict[str, Any]:
-    redis_url = (app_config.get_env_setting("REDIS_URL") or "").strip() or None
+    redis_url = app_config.get_store_url() or None
     backend_type = (app_config.get_env_setting("PERPLEXITY_CACHE_BACKEND") or "local").strip().lower()
     ttl = app_config.get_env_setting("PERPLEXITY_CACHE_TTL")
     if ttl:

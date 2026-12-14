@@ -1,6 +1,6 @@
 ---
 import Layout from '../layouts/Layout.astro'
-import { marked } from 'marked'
+import { renderMarkdown } from '../services/markdown.js'
 
 async function fetchJSON(url) {
   const res = await fetch(url)
@@ -10,7 +10,7 @@ async function fetchJSON(url) {
 
 const entry = await fetchJSON('http://api:8000/wiki/page-entries?page_name=Impressum')
 const content = entry.find(e => e.ispublic)?.entry_content || ''
-const contentHtml = marked.parse(content.replace(/^# .+\n+/, '').trim())
+const contentHtml = renderMarkdown(content.replace(/^# .+\n+/, '').trim())
 ---
 <Layout title="Impressum" canonicalPath="/astro-wiki/impressum/">
   <article>

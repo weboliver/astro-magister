@@ -543,7 +543,7 @@ _CACHE = create_provider_cache(
     prefix=(app_config.get_env_setting("PERPLEXITY_CACHE_PREFIX") or "perplexity").strip() or "perplexity",
     max_entries=int(app_config.get_env_setting("PERPLEXITY_CACHE_MAX") or 256),
     ttl_seconds=int(app_config.get_env_setting("PERPLEXITY_CACHE_TTL") or 7 * 24 * 3600),
-    redis_url=(app_config.get_env_setting("REDIS_URL") or "").strip() or None,
+    redis_url=app_config.get_store_url() or None,
     cache_backend_type=(app_config.get_env_setting("PERPLEXITY_CACHE_BACKEND") or "local").strip().lower(),
 )
 

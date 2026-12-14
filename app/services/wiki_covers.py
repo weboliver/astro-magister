@@ -142,8 +142,9 @@ DEFAULT_FG_KEY = 'gold'
 
 # ── Standardbild (IMG-05, D-14 in der B-1-Auflösung) ─────────────────────────────────
 # Das Verzeichnis ``app/static/wiki-covers/`` ist ein gitignoriertes Laufzeit-Artefakt
-# (``.gitignore:127``): eine committete Datei kann es dort nicht geben, und
-# ``git add --force`` ist laut AGENTS.md verboten. Der Miss-Router akzeptiert außerdem nur
+# (``.gitignore``, Regel ``/app/static/wiki-covers/`` — die Zeilennummer wandert): eine
+# committete Datei kann es dort nicht geben, und ``git add --force`` ist laut AGENTS.md
+# verboten. Der Miss-Router akzeptiert außerdem nur
 # inhaltsadressierte Namen (``^[0-9a-f]{32}\.webp$``, ``app/routers/covers.py:27``), ein
 # ``default.webp`` wäre also gar nicht auslieferbar. Das Standardbild ist deshalb eine
 # gewöhnliche Whitelist-Auswahl: Sonne auf Schiefer mit Elfenbein — dieselbe Kette aus

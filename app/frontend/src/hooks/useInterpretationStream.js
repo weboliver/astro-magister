@@ -10,9 +10,22 @@
 import { useState, useCallback } from 'react'
 import { postStream } from '../services/api'
 import { parseSseBlock } from '../utils/sseParser'
+import {
+  ERROR_KIND,
+  STREAM_TEXT,
+  isUsableDetail,
+  readRetryAfterSeconds,
+  streamError,
+} from '../utils/streamErrors'
 
 /**
  * Standalone async SSE stream reader — resolves on completion or rejects on error.
+ *
+ * Jeder Ausgang wird klassifiziert (CHAT-06/D-09): ein Wurf vor der Antwort ist `network`,
+ * ein Nicht-2xx ist `http` (mit Status und `Retry-After`), ein SSE-`error`-Event ist `stream`
+ * und ein Ende ohne `done` ist `aborted`. Die Meldung ist das brauchbare Backend-Detail,
+ * sonst die deutsche Standardmeldung der Klasse — ein generischer Client-Text („Request
+ * failed (500)“) wird nie als Detail weitergereicht (G1).
  *
  * @param {string} path - API endpoint path (e.g. '/houses/stream')
  * @param {object} payload - POST body payload
@@ -23,56 +36,79 @@ import { parseSseBlock } from '../utils/sseParser'
  * @param {(id: number) => void} callbacks.onSaved - Called on 'saved' event
  */
 export async function streamInterpret(path, payload, { onMeta, onSummaryDelta, onDone, onSaved }) {
-  const streamResp = await postStream(path, payload)
+  let streamResp
+  try {
+    streamResp = await postStream(path, payload)
+  } catch (err) {
+    // Kein Response: DNS, offline, abgebrochene Verbindung — `network`, nie ein roher TypeError.
+    throw streamError(ERROR_KIND.NETWORK, err?.message)
+  }
 
   if (!streamResp.ok) {
-    let detail = `Request failed (${streamResp.status})`
-    try {
-      const errorBody = await streamResp.json()
-      detail = errorBody.detail || detail
-    } catch (_) {
-      try {
-        const text = await streamResp.text()
-        if (text) detail = text
-      } catch (_) { /* keep status-based detail */ }
-    }
-    throw new Error(detail)
+    const retryAfterSeconds = readRetryAfterSeconds(streamResp.headers)
+    const body = await streamResp.json().catch(() => null)
+    // Nur ein brauchbares Detail durchreichen: sonst greift die Standardmeldung der Klasse.
+    const detail = isUsableDetail(body?.detail) ? body.detail : ''
+    throw streamError(ERROR_KIND.HTTP, detail, {
+      status: streamResp.status,
+      retryAfterSeconds,
+      fallback: streamResp.status === 403
+        ? STREAM_TEXT.standard403Initial
+        : streamResp.status === 429
+          ? STREAM_TEXT.standard429
+          : undefined,
+    })
   }
 
   if (!streamResp.body) {
-    throw new Error('Streaming wird von diesem Browser nicht unterstützt')
+    throw streamError(ERROR_KIND.NETWORK, 'Streaming wird von diesem Browser nicht unterstützt')
   }
 
   const reader = streamResp.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let sawDone = false
 
-  while (true) {
-    const { value, done } = await reader.read()
-    buffer += decoder.decode(value || new Uint8Array(), { stream: !done })
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done })
 
-    const blocks = buffer.split(/\r?\n\r?\n/)
-    buffer = blocks.pop() || ''
+      const blocks = buffer.split(/\r?\n\r?\n/)
+      buffer = blocks.pop() || ''
 
-    for (const block of blocks) {
-      const parsed = parseSseBlock(block)
-      if (!parsed) continue
+      for (const block of blocks) {
+        const parsed = parseSseBlock(block)
+        if (!parsed) continue
 
-      if (parsed.event === 'meta') {
-        onMeta(parsed.data)
-      } else if (parsed.event === 'summary_delta') {
-        onSummaryDelta(parsed.data.content || '')
-      } else if (parsed.event === 'done') {
-        onDone(parsed.data.summary || '')
-      } else if (parsed.event === 'saved') {
-        onSaved(parsed.data.interpretation_id)
-      } else if (parsed.event === 'error') {
-        throw new Error(parsed.data.detail || 'Streaming fehlgeschlagen')
+        if (parsed.event === 'meta') {
+          onMeta(parsed.data)
+        } else if (parsed.event === 'summary_delta') {
+          onSummaryDelta(parsed.data.content || '')
+        } else if (parsed.event === 'done') {
+          sawDone = true
+          onDone(parsed.data.summary || '')
+        } else if (parsed.event === 'saved') {
+          onSaved(parsed.data.interpretation_id)
+        } else if (parsed.event === 'error') {
+          throw streamError(ERROR_KIND.STREAM, parsed.data?.detail)
+        }
       }
-    }
 
-    if (done) break
+      if (done) break
+    }
+  } catch (err) {
+    // Kam `done` bereits an, ist die Antwort vollständig: ein Transportfehler beim Abbau
+    // der Verbindung darf eine fertige Erstantwort nicht als Abbruch verwerfen (CR-01).
+    if (sawDone) return
+    // Ein klassifizierter Wurf (SSE-`error`) behält seine Art; nur ein unklassifizierter
+    // Lesefehler ist ein Abbruch — sonst erschiene ein `error`-Event als `aborted` (T-61-13).
+    if (err && err.kind) throw err
+    throw streamError(ERROR_KIND.ABORTED, err?.message)
   }
+
+  // D-10: ein 200er ohne `done` darf nicht still als Erfolg gelten.
+  if (!sawDone) throw streamError(ERROR_KIND.ABORTED, null)
 }
 
 /**

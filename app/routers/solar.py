@@ -3,16 +3,13 @@ from fastapi.responses import StreamingResponse
 import asyncio
 import json
 import logging
-from app.routers._sse_utils import missing_chart_data_event
+from app.routers._sse_utils import missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 
 from app.services.ephemeris import julday, revjul, calc_ut, calc_ut_with_speed, houses
 from app import config as app_config
 from app.schemas.datetime_models import SolarReturnRequest, SolarReturnResponse
-import astronex.chart as chart_module
-from astronex.chart import Chart
-from astronex.config import ORBS as CONFIG_ORBS
-from astronex.nexdate import NeXDate
+from app.services.astro_env import Chart, NeXDate, ensure_orbs, planames
 from pytz import timezone as pytz_timezone
 from app.services.planet_names import get_planet_name
 from app.static.zodiac_names import get_zodiac_name
@@ -251,15 +248,7 @@ def _build_solar_return_response(request: SolarReturnRequest) -> SolarReturnResp
             continue
 
     # 3b. Aspekte zwischen Planeten (für Response):
-    # Ensure global 'orbs' table in chart module is populated (used by Chart.aspects)
-    if not getattr(chart_module, 'orbs', None):
-        chart_module.orbs.extend([
-            CONFIG_ORBS['lum'],
-            CONFIG_ORBS['normal'],
-            CONFIG_ORBS['short'],
-            CONFIG_ORBS['far'],
-            CONFIG_ORBS['useless'],
-        ])
+    ensure_orbs()
 
     chart = Chart()
     # ensure planets list order matches chart expectations: 11 longitudes
@@ -280,7 +269,6 @@ def _build_solar_return_response(request: SolarReturnRequest) -> SolarReturnResp
 
     # Normalize aspects: add human-readable label and separation
     aspects = []
-    aspnames = getattr(chart_module, 'aspnames', None)
     from app.static.aspect_names import get_aspect_english_by_index
     for asp in raw_aspects:
         p1 = asp.get('p1')
@@ -364,7 +352,6 @@ def _build_solar_return_response(request: SolarReturnRequest) -> SolarReturnResp
                 planet_house_parts.append(f"{name} in house {house_text}")
 
         aspect_parts = []
-        planames = getattr(chart_module, 'planames', None)
         for a in aspects:
             p1 = a.get('p1')
             p2 = a.get('p2')
@@ -576,7 +563,7 @@ async def get_solar_return_stream(payload: SolarReturnRequest, request: Request)
                 logger.exception("Failed to save interpretation after solar stream")
         except Exception as exc:
             logger.exception("Error streaming /solar-return/stream")
-            yield _sse_event("error", {"detail": str(exc)})
+            yield stream_error_event(exc)
 
     return StreamingResponse(
         event_stream(),
@@ -593,16 +580,16 @@ async def get_solar_return_stream(payload: SolarReturnRequest, request: Request)
 def get_solar_return_graphic(
     payload: SolarReturnRequest,
     request: Request,
-    width: int = Query(600, gt=0),
-    height: int = Query(600, gt=0),
+    width: int = Query(600, ge=200, le=2048, description="Image width in pixels"),
+    height: int = Query(600, ge=200, le=2048, description="Image height in pixels"),
 ):
     """Render the solar return chart as a PNG graphic.
 
     Args:
         payload: SolarReturnRequest with birth data and target year.
         request: FastAPI Request.
-        width: Image width in pixels (must be > 0).
-        height: Image height in pixels (must be > 0).
+        width: Image width in pixels (200–2048, like every other graphic endpoint).
+        height: Image height in pixels (200–2048, like every other graphic endpoint).
 
     Returns:
         PNG image of the solar return chart.

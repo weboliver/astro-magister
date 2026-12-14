@@ -2,7 +2,9 @@
 
 Defines the ChatProvider ABC that all chat providers (PerplexityClient,
 MistralClient) must implement, and a factory function for runtime
-provider selection via the CHAT_PROVIDER environment variable.
+provider selection: the ``chat_provider`` row in ``app_settings`` comes
+first, and the CHAT_PROVIDER environment variable is only the fallback
+for a readable DB without that row (D-19).
 """
 
 from abc import ABC, abstractmethod
@@ -10,6 +12,8 @@ from typing import Optional, AsyncIterator
 
 import os
 import logging
+
+from fastapi import HTTPException
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +92,43 @@ class ChatProvider(ABC):
 KNOWN_PROVIDERS: list[str] = ["perplexity", "mistral"]
 
 
+class ProviderUnavailable(HTTPException):
+    """Der konfigurierte KI-Anbieter ist nicht verfügbar — fail-closed (D-19).
+
+    Die Klasse ist die einzige 503-Übersetzung der Provider-Factory: Status und deutsche
+    Meldung stehen im Konstruktor, damit weder Router noch ``app/main.py`` sie wiederholen.
+    Sie erbt bewusst von ``fastapi.HTTPException`` (Hausform aus
+    ``app/services/auth_store.py::AuthStoreUnavailable``): die elf Aufrufer in
+    ``app/routers/**`` (zehn Dateien, ``age_points`` zweimal) fangen ``HTTPException``
+    mit ``raise`` ab und reichen den 503 unverändert durch; eine
+    ``RuntimeError``-Unterklasse endete dort als 400 mit Fremdtext.
+
+    Der ``detail``-Text nennt keinen Provider-Wert, keinen Host und keinen SDK-Namen
+    (T-62.1-07). ``reason`` ist ein fester Schlüssel nur für das Log (T-62.1-09), nie
+    ``str(exc)`` — Details bleiben bei ``logger.exception`` auf dem Server.
+    """
+
+    def __init__(self, reason: str = '') -> None:
+        super().__init__(
+            status_code=503,
+            detail=(
+                'Der konfigurierte KI-Anbieter ist nicht verfügbar. '
+                'Bitte den Betreiber informieren.'
+            ),
+        )
+        self.reason = reason
+
+
 def _resolve_provider_name() -> str:
+    """Lies den Provider-Namen — DB zuerst, Env nur als Fallback bei leerer DB.
+
+    Der Env-Fallback gilt nur, wenn die DB lesbar ist und keine Zeile existiert. Ist die
+    Einstellung nicht lesbar, wird der Fehler nicht mehr verschluckt: ein stiller Wechsel
+    auf Perplexity wäre ein Drittland-Transfer, den die Datenschutzerklärung nicht nennt.
+
+    Raises:
+        ProviderUnavailable: ``chat_provider`` ist nicht lesbar (DB-Fehler).
+    """
     try:
         from app.db.session import SessionLocal
         from app.db.models.settings import AppSetting
@@ -101,17 +141,18 @@ def _resolve_provider_name() -> str:
                 return row.setting_value.strip().lower()
         finally:
             session.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.exception('chat_provider_setting_unreadable — fail-closed (D-19)')
+        raise ProviderUnavailable('provider_setting_unreadable') from exc
     return os.getenv("CHAT_PROVIDER", "perplexity").strip().lower()
 
 
 def get_chat_provider(role_type: str = "Laie") -> ChatProvider:
     """Factory: return the active chat provider, resolved from DB or env var.
 
-    Reads the chat_provider setting from the app_settings table first.
-    Falls back to the CHAT_PROVIDER environment variable if no DB setting exists.
-    Final fallback is 'perplexity'.
+    Reads the chat_provider setting from the app_settings table first. Falls back to
+    the CHAT_PROVIDER environment variable only if the DB is readable and no setting
+    row exists. A configured provider that is not available is never silently replaced.
 
     Args:
         role_type: User role (Laie, Fortgeschritten, Experte) for
@@ -121,30 +162,29 @@ def get_chat_provider(role_type: str = "Laie") -> ChatProvider:
         A concrete ChatProvider instance.
 
     Raises:
-        ValueError: If CHAT_PROVIDER is set to an unknown value.
+        ProviderUnavailable: Der konfigurierte Anbieter ist nicht verfügbar —
+            die Einstellung ist nicht lesbar (``provider_setting_unreadable``), das
+            Mistral-SDK fehlt (``mistral_sdk_missing``) oder der Wert ist unbekannt
+            (``unknown_provider``). Fail-closed statt stillem Wechsel auf Perplexity
+            (D-19, T-62.1-07).
     """
     provider = _resolve_provider_name()
+
+    if provider not in KNOWN_PROVIDERS:
+        logger.error('chat_provider_unknown — fail-closed (D-19)')
+        raise ProviderUnavailable('unknown_provider')
 
     if provider == "mistral":
         try:
             from app.services.providers.mistral_client import MistralClient
-        except ImportError:
-            logger.error(
-                "CHAT_PROVIDER=mistral but MistralClient could not be imported. "
-                "Is the mistralai SDK installed? Falling back to perplexity."
+        except ImportError as exc:
+            logger.exception(
+                'mistral_client_unimportable — fail-closed instead of '
+                'falling back to perplexity (D-19)'
             )
-            from app.services.perplexity import PerplexityClient
-            return PerplexityClient(role_type=role_type)
+            raise ProviderUnavailable('mistral_sdk_missing') from exc
         return MistralClient(role_type=role_type)
 
-    if provider == "perplexity":
-        from app.services.perplexity import PerplexityClient
-        return PerplexityClient(role_type=role_type)
-
-    logger.warning(
-        "Unknown CHAT_PROVIDER value '%s'. Falling back to 'perplexity'.",
-        provider,
-    )
     from app.services.perplexity import PerplexityClient
     return PerplexityClient(role_type=role_type)
 

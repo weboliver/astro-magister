@@ -1,6 +1,8 @@
 from datetime import timezone
 from typing import Optional
 
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
@@ -356,7 +358,7 @@ def _get_user_from_token(token: str):
         User dict if token valid and not blacklisted, None otherwise.
 
     Raises:
-        AuthStoreUnavailable: Redis ist konfiguriert, aber nicht erreichbar (D-01). A token
+        AuthStoreUnavailable: Valkey ist konfiguriert, aber nicht erreichbar (D-01). A token
             that cannot be checked against the blacklist must not be accepted, so the
             exception travels to the central 503 translation instead of becoming a 401
             here (D-20: no second translation site).
@@ -651,16 +653,25 @@ async def change_password(
     password_error = validate_password_strength(payload.new_password)
     if password_error:
         raise HTTPException(status_code=400, detail=password_error)
-    ok, was_required = auth_service.change_password(user['id'], payload.old_password, payload.new_password)
+    # WR-02: die drei Service-Aufrufe unten sind synchron — bcrypt (~250 ms) plus SQLAlchemy
+    # blockieren sonst den Event-Loop dieses Workers, also auch SSE-Streams und Health-Checks.
+    # Sie laufen deshalb im Threadpool (Hausmuster app/routers/houses.py); die await-Zeilen
+    # (get_user_by_id_async, issue_access_token) bleiben unveraendert.
+    ok, was_required = await asyncio.to_thread(
+        auth_service.change_password,
+        user['id'],
+        payload.old_password,
+        payload.new_password,
+    )
     if not ok:
         raise HTTPException(status_code=400, detail='Old password incorrect or error')
     if was_required:
-        auth_service.revoke_user_refresh_tokens(user['id'])
+        await asyncio.to_thread(auth_service.revoke_user_refresh_tokens, user['id'])
         user_row = await get_user_by_id_async(user['id'])
         if user_row is None:
             raise _unauthorized_exception()
         access_token = await issue_access_token(user_row)
-        refresh_token = auth_service.create_refresh_token(user['id'])
+        refresh_token = await asyncio.to_thread(auth_service.create_refresh_token, user['id'])
         _set_auth_cookies(response, access_token, refresh_token)
     return {'status': 'ok'}
 

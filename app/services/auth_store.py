@@ -1,12 +1,12 @@
-"""Central guard for the Redis-backed auth stores (Phase 49).
+"""Central guard for the Valkey-backed auth stores (Phase 49).
 
 This module holds exactly four things: the outage exception, the fixed body text for a
 store error that is *not* an outage, the per-worker circuit breaker and the test reset
 hook. Both store modules (``auth_security`` for rate limits and lockouts,
 ``jwt_blacklist`` for token invalidation) run their operations through ``call()``.
 
-Modi (D-04): an empty ``REDIS_URL`` is the documented local mode (no 503); a configured
-but unreachable Redis is an outage and fails closed (D-01).
+Modi (D-04): an empty ``STORE_URL`` is the documented local mode (no 503); a configured
+but unreachable Valkey is an outage and fails closed (D-01).
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ REDIS_CONNECT_TIMEOUT_SECONDS = 0.25
 REDIS_READ_TIMEOUT_SECONDS = 0.5
 
 # Read once at import time, patchable in tests, and the single source of truth for the mode.
-REDIS_URL = (app_config.get_env_setting('REDIS_URL') or '').strip()
+STORE_URL = app_config.get_store_url()
 
 # Measured on redis-py 8.1.0: TimeoutError is NOT a ConnectionError subclass
 # (TimeoutError -> RedisError). Catching only ConnectionError would turn a read timeout
@@ -103,7 +103,7 @@ def reset() -> None:
 
 
 class AuthStoreUnavailable(HTTPException):
-    """Redis is configured but unreachable — fail-closed (D-01/D-20).
+    """Valkey is configured but unreachable — fail-closed (D-01/D-20).
 
     The class is also the single 503 translation: status, German message and ``Retry-After``
     live in the constructor, so neither ``app/main.py`` nor any router repeats them.
