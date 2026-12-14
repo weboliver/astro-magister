@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 import re
+import uuid
 
 
 def _slugify(name: str, entry_id: int) -> str:
@@ -27,6 +28,18 @@ def _slugify(name: str, entry_id: int) -> str:
     """
     base = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')
     return f"{base}-{entry_id}"
+
+
+def _draft_slug(name: str) -> str:
+    """Eindeutiger Zwischen-Slug fuer den INSERT, bevor die ``entry_id`` vergeben ist.
+
+    ``entries.slug`` ist NOT NULL und eindeutig; der endgueltige Slug traegt aber die erst
+    beim INSERT vergebene ``entry_id`` (siehe :func:`_slugify`). Der Zwischenwert muss
+    deshalb nur eindeutig sein, nicht huebsch — er wird im selben Vorgang ersetzt
+    (:func:`create_entry`, 62.1-WIKI-01).
+    """
+    base = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')
+    return f"{base}-draft-{uuid.uuid4().hex}"
 
 
 def _model_to_dict(instance) -> dict:
@@ -851,10 +864,16 @@ def create_entry(data: dict) -> dict:
     try:
         row = Entry()
         _apply_changes(row, data, ENTRY_FIELDS)
+        # 62.1-WIKI-01 (WINDOWS.md #19): der endgueltige Slug traegt die ``entry_id`` und entsteht
+        # deshalb erst beim INSERT — die Spalte ist aber NOT NULL und eindeutig, und der frueher
+        # hier stehende ``flush()`` vor der Slug-Zuweisung scheiterte auf jedem Schema mit dieser
+        # Bedingung mit einer NotNullViolation (400). Der eindeutige Zwischenwert macht den INSERT
+        # moeglich; derselbe Vorgang (eine Transaktion, ein Commit) ersetzt ihn sofort danach
+        # durch ``<name>-<entry_id>``. Keine Migration, kein neues Slug-Schema.
+        row.slug = _draft_slug(row.entry_name)
         session.add(row)
         session.flush()
         row.slug = _slugify(row.entry_name, row.entry_id)
-        session.add(row)
         session.commit()
         session.refresh(row)
         return _model_to_dict(row)

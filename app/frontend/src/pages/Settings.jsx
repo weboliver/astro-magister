@@ -723,6 +723,20 @@ export default function Settings(){
   const handleShowNewRelease = () => setShowNewPwd(false)
   const handleShowConfirmPress = () => setShowConfirmPwd(true)
   const handleShowConfirmRelease = () => setShowConfirmPwd(false)
+  // A5-02: Tastatur und Voice-Control lösen nur `click` aus (`detail === 0`); ein Zeiger-Klick
+  // hat `detail >= 1` und gehört zum Halten (mousedown/mouseup), das unverändert bleibt.
+  const handleShowOldToggle = (e) => {
+    if (e.detail !== 0) return
+    setShowOldPwd((visible) => !visible)
+  }
+  const handleShowNewToggle = (e) => {
+    if (e.detail !== 0) return
+    setShowNewPwd((visible) => !visible)
+  }
+  const handleShowConfirmToggle = (e) => {
+    if (e.detail !== 0) return
+    setShowConfirmPwd((visible) => !visible)
+  }
 
   async function saveProfile(e){
     e.preventDefault()
@@ -1240,6 +1254,7 @@ export default function Settings(){
                 <input style={fieldControlStyle} type={showOldPwd ? 'text' : 'password'} value={oldPwd} onChange={e=>setOldPwd(e.target.value)} />
                 <button
                   type="button"
+                  onClick={handleShowOldToggle}
                   onMouseDown={handleShowOldPress}
                   onMouseUp={handleShowOldRelease}
                   onMouseLeave={handleShowOldRelease}
@@ -1247,6 +1262,7 @@ export default function Settings(){
                   onTouchEnd={handleShowOldRelease}
                   style={{marginLeft:8, padding: '5px 5px', cursor: 'pointer'}}
                   aria-label={showOldPwd ? 'Altes Passwort verbergen' : 'Altes Passwort anzeigen'}
+                  aria-pressed={showOldPwd}
                 >
                   {showOldPwd ? '🙈' : '👁️'}
                 </button>
@@ -1258,6 +1274,7 @@ export default function Settings(){
                 <input style={fieldControlStyle} type={showNewPwd ? 'text' : 'password'} value={newPwd} onChange={e=>setNewPwd(e.target.value)} />
                 <button
                   type="button"
+                  onClick={handleShowNewToggle}
                   onMouseDown={handleShowNewPress}
                   onMouseUp={handleShowNewRelease}
                   onMouseLeave={handleShowNewRelease}
@@ -1265,6 +1282,7 @@ export default function Settings(){
                   onTouchEnd={handleShowNewRelease}
                   style={{marginLeft:8, padding: '5px 5px', cursor: 'pointer'}}
                   aria-label={showNewPwd ? 'Neues Passwort verbergen' : 'Neues Passwort anzeigen'}
+                  aria-pressed={showNewPwd}
                 >
                   {showNewPwd ? '🙈' : '👁️'}
                 </button>
@@ -1276,6 +1294,7 @@ export default function Settings(){
                 <input style={fieldControlStyle} type={showConfirmPwd ? 'text' : 'password'} value={confirmPwd} onChange={e=>setConfirmPwd(e.target.value)} />
                 <button
                   type="button"
+                  onClick={handleShowConfirmToggle}
                   onMouseDown={handleShowConfirmPress}
                   onMouseUp={handleShowConfirmRelease}
                   onMouseLeave={handleShowConfirmRelease}
@@ -1283,6 +1302,7 @@ export default function Settings(){
                   onTouchEnd={handleShowConfirmRelease}
                   style={{marginLeft:8, padding: '5px 5px', cursor: 'pointer'}}
                   aria-label={showConfirmPwd ? 'Bestätigung verbergen' : 'Bestätigung anzeigen'}
+                  aria-pressed={showConfirmPwd}
                 >
                   {showConfirmPwd ? '🙈' : '👁️'}
                 </button>

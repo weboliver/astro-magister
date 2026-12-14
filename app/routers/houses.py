@@ -19,7 +19,7 @@ from app.services import interpretation_store as _istore
 from app.schemas.interpretations import InterpretationCreate, MessageCreate as InterpMessageCreate
 
 router = APIRouter(tags=["houses"], dependencies=[Depends(require_authenticated_user)])
-from app.routers._sse_utils import missing_chart_data_event
+from app.routers._sse_utils import missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 
 HOUSES_SYSTEM_PROMPT = "houses"
@@ -293,7 +293,7 @@ async def get_houses_stream(payload: DateTimeRequest, request: Request):
                 logger.exception("Failed to save interpretation after houses stream")
         except Exception as exc:
             logger.exception("Error streaming /houses/stream")
-            yield _sse_event("error", {"detail": str(exc)})
+            yield stream_error_event(exc)
 
     return StreamingResponse(
         event_stream(),
@@ -320,7 +320,6 @@ def get_houses_graphic(
 
     try:
         chart = build_chart_from_request(payload)
-        print(payload)
         png_bytes = draw_chart_png(
             request.app, chart, width, height, operation='draw_house'
         )

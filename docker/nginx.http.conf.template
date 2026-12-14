@@ -292,6 +292,14 @@ server {
         add_header X-Robots-Tag $robots_header always;
     }
 
+    # D-27: Altpfade eines frueheren Webauftritts antworten mit 410 Gone statt mit dem
+    # SPA-Fallback (200 plus clientseitiges "Seite nicht gefunden" = Soft 404). `^~` laesst den
+    # Praefix vor jeder Regex-Location gewinnen; der Block steht deshalb vor `location /`.
+    # Weitere Alt-Praefixe nur, wenn die Search Console sie belegt.
+    location ^~ /event/ {
+        return 410;
+    }
+
     # SPA (Vite dev server). Phase 47 (D-02/R-01): this is a CATCH-ALL proxy — it serves the
     # HTML documents AND every Vite module / hashed bundle. So `private, no-cache` must hang on
     # the RESPONSE type (map $sent_http_content_type) and the suppressed conditional request on

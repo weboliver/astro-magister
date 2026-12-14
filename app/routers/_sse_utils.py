@@ -5,6 +5,8 @@ import json
 import logging
 from typing import TYPE_CHECKING, AsyncIterator, Callable, Optional
 
+from fastapi import HTTPException
+
 if TYPE_CHECKING:
     from app.services.providers import ChatProvider
 
@@ -49,6 +51,41 @@ def missing_chart_data_event(context_type: str) -> str:
     """
     logger.warning("Kein Daten-Prompt für die KI-Auswertung (context=%s) — error-Event statt leerer summary", context_type)
     return sse_event("error", {"detail": MISSING_CHART_DATA_DETAIL})
+
+
+# Fester Fehlertext für eine unerwartete Ausnahme im Stream (IN-06, GitHub Code Scanning
+# py/stack-trace-exposure, Alerts #3–#10). Der Wortlaut ist absichtlich derselbe wie
+# `STREAM_TEXT.standardStream` in `app/frontend/src/utils/streamErrors.js`: Backend und
+# Frontend werden getrennt ausgeliefert, deshalb steht die eine Aussage an zwei Stellen —
+# wer sie ändert, ändert beide.
+STREAM_ERROR_DETAIL = "Bei der Erstellung der Antwort ist ein Fehler aufgetreten."
+
+
+def stream_error_event(exc: BaseException) -> str:
+    """Übersetzt eine Ausnahme in das SSE-`error`-Event — der einzige Übersetzungspunkt.
+
+    Eine unerwartete Ausnahme (DB-Treiber, HTTP-Client, Anbieter-Antwort) trägt interne
+    Hosts, SQL-Fragmente oder Anbietertexte. Diese Diagnose gehört ausschließlich ins Log,
+    wo `logger.exception` sie an jeder Aufrufstelle schon festhält — in den Browser geht
+    sie nicht (GitHub Code Scanning `py/stack-trace-exposure`, IN-06). Dort steht
+    :data:`STREAM_ERROR_DETAIL`.
+
+    Bewusst für den Nutzer formulierte Fehler bleiben erhalten: eine
+    :class:`fastapi.HTTPException` mit nicht-leerem `str`-`detail` (z. B. der 429-Pfad des
+    Rate-Limits) reicht ihren Text unverändert durch. Ein `detail`, das kein String ist
+    (etwa eine Validierungsliste), wird nicht an den Client serialisiert, sondern durch
+    :data:`STREAM_ERROR_DETAIL` ersetzt.
+
+    Args:
+        exc: Die im äußeren `except` des SSE-Generators gefangene Ausnahme.
+
+    Returns:
+        Formatiertes SSE-`error`-Event mit dem Text für den Nutzer.
+    """
+    detail = getattr(exc, "detail", None)
+    if isinstance(exc, HTTPException) and isinstance(detail, str) and detail.strip():
+        return sse_event("error", {"detail": detail})
+    return sse_event("error", {"detail": STREAM_ERROR_DETAIL})
 
 
 async def sse_stream_ai_interpretation(
@@ -186,4 +223,4 @@ async def sse_stream_ai_interpretation(
 
     except Exception as exc:
         logger.exception("Error in AI stream")
-        yield sse_event("error", {"detail": str(exc)})
+        yield stream_error_event(exc)

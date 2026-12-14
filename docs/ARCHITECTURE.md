@@ -22,7 +22,7 @@ The system is layered:
   proxies `/api/`, nginx proxies `/api/` in production.
 - A **GTK3 desktop application** (`astronex/`, "Astro-Nex") shares the same calculation core
   and is fully independent of the web stack.
-- **PostgreSQL** is the primary datastore (schema managed by Alembic migrations); **Redis**
+- **PostgreSQL** is the primary datastore (schema managed by Alembic migrations); **Valkey**
   backs the JWT blacklist, rate limiting, and the AI provider response cache.
 - **nginx** terminates TLS and routes traffic to the API, the Vite frontend, and the static
   Astro wiki under `/astro-wiki/`.
@@ -40,8 +40,8 @@ graph TD
     N -->|"/" SPA| FE[Vite frontend :5173<br/>app/frontend]
     N -->|"/astro-wiki/*"| WIKIDIST[Astro wiki dist<br/>app/wiki/dist]
 
-    API --> DB[(PostgreSQL 16<br/>port 5433:5432 host)]
-    API --> RD[(Redis 7<br/>jwt blacklist, AI cache)]
+    API --> DB[(PostgreSQL 18.7<br/>port 5433:5432 host)]
+    API --> RD[(Valkey 9.2.1<br/>jwt blacklist, AI cache)]
     API --> SWISS[Swiss Ephemeris<br/>pysw.py + _pysw.so<br/>ext/ext64 sources]
     API --> NEXCORE[Shared desktop core<br/>astronex/ (chart, drawing)]
     API --> AI[AI providers<br/>Perplexity / Mistral]
@@ -69,18 +69,23 @@ dependencies.
    proxies the same single `/api/` prefix (and strips it) to `VITE_PROXY_TARGET`
    (default `http://localhost:8000`, `vite.config.js`). `/api/` is the only API entrance on both
    paths; there are no per-feature prefixes and no separate `/theme/` location.
-2. `DatabaseMiddleware` (`app/db/middleware.py`) opens a request-scoped SQLAlchemy session,
-   stored on `request.state.db_session`, commits on success and rolls back on error.
-3. The `log_requests` HTTP middleware (`app/main.py`) records timing into
+2. **Middleware.** Two middlewares run, and neither owns a database session: the
+   `CORSMiddleware` (origins from `CORS_ORIGINS`, credentials enabled only for a non-empty list)
+   and the `log_requests` HTTP middleware (`app/main.py`), which records timing into
    `PerformanceMonitor` (exposed at `app.state.performance_monitor`) and adds an
-   `X-Astronex-Process-Time` response header.
-4. The router validates the payload against Pydantic schemas in `app/schemas/`, calls a
-   service, and returns the response model. Routers requiring authentication depend on
-   `require_authenticated_user` (`app/routers/auth.py`).
+   `X-Astronex-Process-Time` response header. Every caller opens and closes its own session.
+3. The router validates the payload against Pydantic schemas in `app/schemas/`, calls a
+   service, and returns the response model. Authentication is enforced at router level:
+   the calculation routers (positions, houses, horoscope, transits, synastry, …) declare
+   `dependencies=[Depends(require_authenticated_user)]`, admin-only surfaces (e.g. the cache
+   router, the wiki home-curation endpoints) use `require_admin_user` — both defined in
+   `app/routers/auth.py`.
 
 ### Startup sequence
 
-`app/main.py` registers a FastAPI `lifespan` handler that runs once at boot:
+In the `api` container, `scripts/docker_init_postgres.sh` runs before Uvicorn starts (see the
+service `command` in `docker/docker-compose.yml`). After that, `app/main.py` registers a FastAPI
+`lifespan` handler that runs once per worker at boot:
 
 1. Resolves the repository root and `~/.astronex` writable home directory.
 2. `app_config.init_swisseph_path()` — locates the Swiss Ephemeris data files
@@ -91,6 +96,11 @@ dependencies.
 4. Refreshes the glyph PNG cache with the accent colors stored in the DB and installs the
    German country-name translations (`astronex.countries.install('de')`).
 
+A failed database bootstrap does not stop the boot: the lifespan stores the result in
+`app.state.db_init_report`, and the public `GET /health` endpoint reports it (merged with the
+shared bootstrap report file, since `app.state` is per worker) as warnings next to the glyph
+font check.
+
 ### AI interpretation flow (SSE endpoints)
 
 Endpoints such as `POST /horoscope/stream`, `/planets/stream`, `/houses/stream`,
@@ -100,23 +110,35 @@ Endpoints such as `POST /horoscope/stream`, `/planets/stream`, `/houses/stream`,
 1. The router computes the chart facts (planet longitudes, houses, aspect positions) from
    the ephemeris layer and builds a text summary.
 2. It asks `get_chat_provider(role_type)` (`app/services/providers/__init__.py`) for the
-   active `ChatProvider` — resolved from the `chat_provider` row in `app_settings`, falling
-   back to the `CHAT_PROVIDER` env var (`perplexity` by default).
+   active `ChatProvider`. Selection is DB-first: the `app_settings.chat_provider` row decides,
+   the `CHAT_PROVIDER` env var (`perplexity` by default) is only the fallback for a readable
+   database without that row. An unreadable setting or an unknown value fails closed — `503`
+   with a fixed reason instead of an answer from the wrong provider (62.1 D-19).
 3. The provider streams completion chunks back over SSE; responses are cached
-   (`app/services/providers/_cache.py`) in Redis or in-process memory. All AI endpoints
+   (`app/services/providers/_cache.py`) in the Valkey store or in-process memory. All AI endpoints
    respect `DISABLE_AI` (placeholder text) and AI-specific rate limits.
 4. Interpretation sessions and their messages are persisted via
    `app/services/interpretation_store.py` (`user_interpretations`,
    `user_interpretation_messages` tables) and served back through
    `app/routers/interpretations.py`.
 
+A saved interpretation is displayed as a thread of rounds: each round is derived from the `role`
+and `position` columns (the concatenated text is never parsed), every completed round streams
+live into the thread, and the German UI announces exactly one sentence per round — never one per
+token.
+
 ### Chart image rendering
 
-`POST /horoscope/graphic`, `/houses/graphic`, `/synastry/graphic` and
-`solar-return/graphic` return PNG images: the router builds an `astronex.chart.Chart`,
-then `app/services/horoscope_graphics.py` renders it with Cairo. Zodiac/planet glyphs are
-rendered separately by `app/services/glyph_renderer.py` (Pillow + `Astro-Nex.ttf`) and
-served by `app/routers/glyphs.py` at `/sign/{index}`, `/planet/{index}`, `/background`.
+`POST /horoscope/graphic`, `/houses/graphic`, `/synastry/graphic`, `/transits/graphic`,
+`/nodes/graphic` and `/solar-return/graphic` return PNG images: the router builds an
+`astronex.chart.Chart` (`build_chart_from_request`), then `draw_chart_png` in
+`app/services/horoscope_graphics.py` renders it with Cairo through the desktop drawing code.
+The static age-point illustration is served without authentication at
+`/age-points/ap-graphic` (`public_router` in `app/routers/age_points.py`). Zodiac/planet
+glyphs are rendered separately by `app/services/glyph_renderer.py` (Pillow + `Astro-Nex.ttf`)
+and served by `app/routers/glyphs.py` under the `/theme/glyph` prefix:
+`/theme/glyph/sign/{index}` serves the sign glyph PNG. `/theme/glyph/planet/{index}` and `/theme/glyph/background`
+are declared but not implemented and always return 404 "Not implemented".
 
 ### Article cover images (render-on-miss)
 
@@ -154,16 +176,15 @@ in one call — the server, not CMS discipline, rules out duplicate `home_order`
 
 | Abstraction | Location | Purpose |
 | --- | --- | --- |
-| `FastAPI` app | `app/main.py` | Application entry point; lifespan, CORS, `DatabaseMiddleware`, request logging, router registration |
+| `FastAPI` app | `app/main.py` | Application entry point; lifespan, CORS, request logging, router registration |
 | `APIRouter` modules | `app/routers/*.py` | Per-feature HTTP surface (positions, houses, auth, wiki, …) |
-| `DatabaseMiddleware` / `get_db_session` | `app/db/middleware.py` | Request-scoped SQLAlchemy sessions (commit/rollback/close) |
-| `Base`, `engine`, `SessionLocal` | `app/db/session.py` | SQLAlchemy declarative base, engine and session factory; `DATABASE_URL` built from env (`DATABASE_URL` or `DB_HOST`/`DB_NAME`/`DB_USER`/`DB_PASSWORD`, port 5432) |
+| `Base`, `engine`, `SessionLocal` | `app/db/session.py` | SQLAlchemy declarative base, engine and session factory; `get_session()` returns a new session the caller closes; `DATABASE_URL` built from env (`DATABASE_URL` or `DB_HOST`/`DB_NAME`/`DB_USER`/`DB_PASSWORD`, port 5432) |
 | `pysw` module | `pysw.py` (+ `_pysw.so`) | SWIG binding of Swiss Ephemeris: `julday`, `revjul`, `sidtime`, `calc`, `calc_ut`, `calc_ut_with_speed`, `houses`, `fixstar`, `setpath`; planet/house calls are LRU-cached (maxsize 16384) |
 | `app.services.ephemeris` | `app/services/ephemeris.py` | Thin re-export of `pysw` functions used by routers |
 | `ChatProvider` ABC | `app/services/providers/__init__.py` | Interface for AI providers (`stream_completion`, `chat_completion`, caching, prompt resolution); implemented by `PerplexityClient` (`app/services/perplexity.py`) and `MistralClient` (`app/services/providers/mistral_client.py`) |
 | `PerformanceMonitor` | `app/services/performance.py` | Thread-safe per-route timing statistics on `app.state.performance_monitor` |
 | `Chart` | `astronex/chart.py` | Shared chart computation core used by both the API and the desktop app |
-| Auth helpers | `app/services/auth.py`, `auth_security.py`, `jwt_blacklist.py` | JWT issue/verify (HS256), refresh-token handling, login rate limiting/lockout, Turnstile captcha verification, Redis-backed token blacklist |
+| Auth helpers | `app/services/auth.py`, `auth_security.py`, `jwt_blacklist.py` | JWT issue/verify (HS256), refresh-token handling, login rate limiting/lockout, Turnstile captcha verification, Valkey-backed token blacklist |
 | `init_users_db` | `app/services/db_init.py` | Startup schema bootstrap via Alembic (PostgreSQL) or `create_all` (SQLite); role seeding; sequence repair |
 
 ## Directory Structure Rationale
@@ -189,8 +210,8 @@ astronex/
 │   ├── db/local.db      # Bundled SQLite location database (reflected read-only by app/db/models/local.py)
 │   └── resources/       # Fonts (Astro-Nex.ttf), images, charts.db, Swiss Ephemeris data (sefstars.txt, *.se1)
 ├── ext/ext64/           # Swiss Ephemeris C sources + SWIG interface (pysw.i) → _pysw.so
-├── alembic/             # Database migrations (alembic.ini at repo root; 15 revision files in versions/)
-├── docker/              # docker-compose services, Dockerfiles, nginx templates, helper scripts
+├── alembic/             # Database migrations (alembic.ini at repo root; revision files in versions/)
+├── docker/              # docker-compose services, Dockerfiles, nginx templates, build/start/update scripts, backup/ (pg_dump backup + restore scripts)
 └── scripts/             # DB bootstrap and migration helper scripts (docker_init_postgres.sh, …)
 ```
 
@@ -210,8 +231,8 @@ Services defined in `docker/docker-compose.yml` on a private bridge network
 
 | Service | Image | Fixed IP | Role |
 | --- | --- | --- | --- |
-| `db` | postgres:16-alpine | `<NETWORK_IP_PREFIX>.10` | Primary datastore; host port 5433 → container 5432 |
-| `redis` | redis:7-alpine | `…​.11` | Token blacklist, AI response cache, rate-limit state |
+| `db` | postgres:18.7-alpine | `<NETWORK_IP_PREFIX>.10` | Primary datastore; host port 5433 → container 5432 |
+| `valkey` | valkey/valkey:9.2.1-alpine | `…​.11` | Token blacklist, AI response cache, rate-limit state |
 | `api` | astronex-api:dev | `…​.12` | Uvicorn on 8000 (4 workers; `--reload` when `DEBUG=true`) |
 | `frontend` | node:24-alpine | `…​.13` | Vite dev server or built preview on 5173 |
 | `wiki-builder` | node:24-alpine | `…​.14` | HTTP build server on 9000 (`POST /build` → `npm run build` in `app/wiki`) |
@@ -220,5 +241,13 @@ Services defined in `docker/docker-compose.yml` on a private bridge network
 <!-- VERIFY: deployment-time values are not verifiable from the repository alone — production: the Let's Encrypt domains, NGINX_SERVER_NAME and the certificate paths, the latter derived from PRIMARY_DOMAIN by docker/nginx-entrypoint.sh (/etc/letsencrypt/live/$PRIMARY_DOMAIN/fullchain.pem + privkey.pem) after LETSENCRYPT_DOMAINS is rendered; development only: DEV_SSL_CERT_PATH / DEV_SSL_KEY_PATH for the mkcert certificates used in the DEBUG=true branch -->
 
 The `api` service sets `DATABASE_URL=postgresql+psycopg2://...@db:5432/...` and
-`REDIS_URL=redis://redis:6379/0` explicitly; the `frontend` service passes
+`VALKEY_URL=redis://valkey:6379/0` explicitly; the `frontend` service passes
 `VITE_PROXY_TARGET=http://api:8000` to the Vite proxy.
+
+The `api` and `nginx` containers run hardened: the process identity is `USER 1000:1000` in
+the respective Dockerfile and both drop every capability (`cap_drop: [ALL]`);
+`no-new-privileges:true` is set for all six services; and the `api` root filesystem is `read_only: true` with explicit `tmpfs` mounts for every
+path it writes to (`/tmp`, `/run`, `/var/tmp`, `/home/app/.astronex`, `/home/app/.cache`).
+The repository bind mount (`../:/workspace`) stays writable for `api`, `frontend` and
+`wiki-builder`; `nginx` mounts it read-only to serve the wiki build and the cover images.
+Certificates live in the named volumes `letsencrypt_data` and `certbot_webroot`.

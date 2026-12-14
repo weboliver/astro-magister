@@ -27,6 +27,54 @@ from app.db.models.locations import (
 )
 
 
+# ---------------------------------------------------------------------------
+# Fassade zur Desktop-Bibliothek `astronex` (D-04)
+#
+# `astronex/**` ist für dieses Projekt schreibgeschützt. Damit ein Update der
+# Desktop-Bibliothek nicht unbemerkt an zehn Stellen bricht, greift `app/`
+# ausschließlich über die Namen aus diesem Abschnitt zu. Es sind Re-Exporte,
+# keine Kopien — `ORB_MATRIX` ist dieselbe Listeninstanz wie `astronex.chart.orbs`.
+# ---------------------------------------------------------------------------
+from astronex import chart as _astronex_chart
+from astronex import gi_init  # noqa: F401  (Seiteneffekt: GObject-Introspection)
+from astronex.chart import Chart, aspclass, aspnames, planames, planclass, zodnames
+from astronex.config import ORBS as CONFIG_ORBS
+from astronex.countries import COUNTRY_TRANSLATIONS
+from astronex.nexdate import NeXDate
+
+# Dieselbe Liste wie `astronex.chart.orbs` — bewusst ohne `list(...)` und ohne `[:]`:
+# eine Kopie würde die Befüllung durch `ensure_orbs()` für `Chart.aspects()` wirkungslos machen.
+ORB_MATRIX = _astronex_chart.orbs
+
+
+def ensure_orbs() -> None:
+    """Füllt die geteilte Orb-Matrix genau einmal.
+
+    Fünf Aufrufstellen (vier Router-Patches plus `transits`) brauchen die Orb-Tabelle,
+    bevor `Chart.aspects()` sie liest. Der Schutz gegen ein wiederholtes Anhängen steht
+    hier und nicht in fünf Kopien: ein nacktes `ORB_MATRIX.extend([...])` pro Request
+    ließe die prozessweite Liste unbegrenzt wachsen (K-11).
+    """
+    if ORB_MATRIX:
+        return
+    ORB_MATRIX.extend([
+        CONFIG_ORBS['lum'],
+        CONFIG_ORBS['normal'],
+        CONFIG_ORBS['short'],
+        CONFIG_ORBS['far'],
+        CONFIG_ORBS['useless'],
+    ])
+
+
+def install_country_translations(language: str = 'de') -> None:
+    """Installiert die Länderübersetzungen der Desktop-Bibliothek.
+
+    Args:
+        language: Sprachcode für `astronex.countries.install`.
+    """
+    countries.install(language)
+
+
 class AstroEnvironment:
     """Holds the shared Astronex boss/state needed for drawing."""
 

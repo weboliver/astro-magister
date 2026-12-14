@@ -4,7 +4,9 @@ import { useInterpretationPage } from '../hooks/useInterpretationPage'
 import { usePersonSelection } from '../contexts/PersonSelectionContext'
 import { apiUrl, post, postWithSignal } from '../services/api'
 import { streamInterpret } from '../hooks/useInterpretationStream'
-import { streamFollowup } from '../hooks/useInterpretations'
+import {
+  ERROR_KIND, STREAM_TEXT, formatStreamErrorMessage, isUsableDetail, readRetryAfterSeconds, standardDetail,
+} from '../utils/streamErrors'
 import { normalizeAdditionalQuestion } from '../utils/aiPrompt'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { ErrorMessage } from '../components/ErrorMessage'
@@ -13,6 +15,9 @@ const sharedAgePointsTransitCache = new Map()
 const AP_MARKER_ROTATION_OFFSET = -130
 
 export default function AgePoints() {
+  // AgePoints ist der dritte lokale Streaming-Pfad — inklusive des einzigen nicht-streamenden
+  // Fallbacks im Repo (`POST /age-points`): Umschalter und alle drei Reset-Stellen im selben
+  // Schnitt (60-04).
   const hookState = useInterpretationPage({
     graphicEndpoint: '/age-points/graphic',
     cacheKeyPrefix: 'age-points',
@@ -31,8 +36,6 @@ export default function AgePoints() {
   const [apMarker, setApMarker] = useState(null)
   const [showComputeSummary, setShowComputeSummary] = useState(false)
 
-  const followupBaseRef = useRef('')
-  const localSummaryRef = useRef(null)
   const imageUrlRef = useRef(null)
   const chartCacheRef = useRef(sharedAgePointsTransitCache)
   const graphicAbortRef = useRef(null)
@@ -46,12 +49,14 @@ export default function AgePoints() {
     timezone, setTimezone, latitude, setLatitude, longitude, setLongitude,
     datetimeLocal, setDatetimeLocal,
     resp, setResp,
-    cachedSummary, setCachedSummary,
     additionalQuestion, setAdditionalQuestion,
     activeInterpretationId, setActiveInterpretationId,
     dropdownRefreshToken, setDropdownRefreshToken,
     isNarrow,
-    followups, setFollowups, currentFollowup, setCurrentFollowup,
+    currentFollowup, setCurrentFollowup,
+    maxFollowupsReached,
+    submitFollowup,
+    thread,
   } = hookState
 
   const activeSubject = useMemo(() => {
@@ -228,14 +233,13 @@ export default function AgePoints() {
     setChartImage(null)
     setApMarker(null)
     setShowComputeSummary(false)
-    setCachedSummary('')
+    thread.reset()
     setChartError('')
     setChartLoading(false)
     setActiveInterpretationId(null)
     setAdditionalQuestion('')
-    setFollowups([])
     setCurrentFollowup('')
-  }, [selectedPersonId, selectedPerson])
+  }, [selectedPersonId, selectedPerson, thread.reset])
 
   // Unmount cleanup
   useEffect(() => () => {
@@ -251,10 +255,9 @@ export default function AgePoints() {
   // Initial mount clear
   useEffect(() => {
     setShowComputeSummary(false)
-    setCachedSummary('')
-    setFollowups([])
+    thread.reset()
     setCurrentFollowup('')
-  }, [])
+  }, [thread.reset])
 
   // Fetch age point options
   useEffect(() => {
@@ -308,35 +311,25 @@ export default function AgePoints() {
     const normalizedAdditionalQuestion = normalizeAdditionalQuestion(additionalQuestion)
     if (activeInterpretationId) {
       const normalizedFollowup = normalizeAdditionalQuestion(currentFollowup)
-      if (!normalizedFollowup || followups.length >= 10) return
-      setLocalLoading(true)
+      if (!normalizedFollowup || maxFollowupsReached) return
       setShowComputeSummary(true)
-      followupBaseRef.current = cachedSummary
-      const questionText = normalizedFollowup
-      const questionNumber = followups.length + 1
-      const separatorPrefix = `\n\n---\n\n**Zusatzfrage ${questionNumber}:** ${questionText}\n\n`
-      let streamedText = ''
-      try {
-        await streamFollowup(activeInterpretationId, normalizedFollowup, {
-          onDelta: (chunk) => {
-            streamedText += chunk
-            setCachedSummary(followupBaseRef.current + separatorPrefix + streamedText)
-          },
-          onDone: (summary) => {
-            const finalText = summary || streamedText
-            setCachedSummary(followupBaseRef.current + separatorPrefix + finalText)
-            setFollowups(prev => [...prev, { question: questionText }])
-            setCurrentFollowup('')
-          },
-          onError: (err) => { setResp({ ok: false, error: err.message }) },
-        })
-      } finally { setLocalLoading(false) }
+      // D-01/D-04: `submitFollowup` legt die Runde vor dem POST an, hält den Latch und lässt
+      // einen Fehler ausschließlich in der Runde; `403`/`429` stehen am Composer. Deshalb hier
+      // kein `setResp` und kein lokales `finally` mehr (der Hook führt `isFollowupLoading`).
+      await submitFollowup(activeInterpretationId, normalizedFollowup, { thread })
       return
     }
 
     setLocalLoading(true)
     setResp(null)
-    setCachedSummary('')
+    thread.reset()
+    // Der Stream gehört zum Kontext dieses Klicks: nach einem Personenwechsel, Logout oder
+    // dem Laden einer anderen Auswertung sind seine Rückrufe wirkungslos.
+    const session = thread.bind()
+    let streamCompleted = false
+    // Vor dem äußeren `try`: nur so kann der äußere `catch` entscheiden, ob die Live-Runde
+    // verworfen werden darf — ein `done` ist eine abgeschlossene Antwort und bleibt stehen,
+    // auch wenn der Fallback danach wirft (T-61-17).
     setShowComputeSummary(true)
     const sel = agePointOptions[selectedAgePointIndex] || null
     if (!sel) {
@@ -357,79 +350,101 @@ export default function AgePoints() {
       try {
         let streamedSummary = ''
         let metaData = null
+
+        // D-03: die Erstantwort-Runde steht ab dem Absenden — mit Frage, wenn eine optionale
+        // Zusatzfrage mitgeschickt wurde, sonst als Pending-Runde.
+        if (normalizedAdditionalQuestion) {
+          session.appendQuestion(normalizedAdditionalQuestion)
+        } else {
+          session.beginAnswer()
+        }
+
         await streamInterpret('/age-points/stream', payload, {
           onMeta: (data) => {
             metaData = data
-            setResp({ ok: true, data: { ...data, summary: streamedSummary } })
+            if (session.isLive()) setResp({ ok: true, data: { ...data, summary: streamedSummary } })
           },
           onSummaryDelta: (content) => {
             streamedSummary += content
-            setCachedSummary(streamedSummary)
-            setResp(prev => {
+            session.appendDelta(content)
+            if (session.isLive()) setResp(prev => {
               const baseData = prev?.data || metaData || {}
               return { ok: true, data: { ...baseData, summary: streamedSummary } }
             })
           },
           onDone: (summary) => {
             streamedSummary = summary || streamedSummary
-            setCachedSummary(streamedSummary)
-            setResp(prev => {
+            session.endAnswer(summary)
+            streamCompleted = true
+            if (session.isLive()) setResp(prev => {
               const baseData = prev?.data || metaData || {}
               return { ok: true, data: { ...baseData, summary: streamedSummary } }
             })
           },
-          onSaved: (id) => setActiveInterpretationId(id),
+          onSaved: (id) => { if (session.isLive()) setActiveInterpretationId(id) },
         })
       } catch (streamErr) {
+        // Kontext gewechselt: Fallback und Anzeige gehören zu einem anderen Klick.
+        if (!session.isLive()) return
+        // D-08/UI-SPEC § 4: der Stream ist ohne `done` gescheitert — erst der nicht-streamende
+        // Fallback. Die Live-Runde bleibt so lange sichtbar; verworfen wird sie erst, wenn
+        // auch der Fallback scheitert (oder selbst wirft, siehe äußerer `catch`).
         const r = await post('/age-points', payload)
         const data = await r.json()
+        if (!session.isLive()) return
         if (!r.ok) {
-          setResp({ ok: false, status: r.status, data, error: data?.detail || `Request failed (${r.status})` })
-          setCachedSummary('')
+          // Kein generischer Client-Text als `error`: nur ein brauchbares Detail oder die
+          // deutsche Standardmeldung der Fehlerklasse, sonst zeigte der globale Kasten
+          // Browser-Rauschen (G1). Der Fallback ist selbst rate-limitiert: `429` trägt wie die
+          // Stream-Pfade die Kontingent-Meldung plus Wiederfreigabezeit aus `Retry-After` (D-09/D-14).
+          setResp({
+            ok: false,
+            status: r.status,
+            retryAfterSeconds: readRetryAfterSeconds(r.headers),
+            data,
+            error: isUsableDetail(data?.detail)
+              ? data.detail
+              : (r.status === 429 ? STREAM_TEXT.standard429 : standardDetail(ERROR_KIND.HTTP, r.status)),
+          })
+          // Keine leere Runde mit „keine Antwort gespeichert" für eine nie gespeicherte
+          // Auswertung — eine bereits mit `done` beendete Antwort bleibt stehen.
+          if (!streamCompleted) session.discard()
         } else {
           setResp({ ok: true, status: r.status, data })
-        }
-        if (r.ok && data) {
-          const summary = data.summary || data.summary_html || ''
-          setCachedSummary(summary)
+          // Pitfall 5: der nicht-streamende Fallback schreibt seine Antwort in den Thread —
+          // `endAnswer` legt die Runde bei Bedarf an, sodass genau eine Runde sichtbar wird.
+          session.endAnswer(data.summary || data.summary_html || '')
         }
       }
     } catch (e) {
-      setResp({ ok: false, error: e.message })
+      if (!session.isLive()) return
+      // Auch ein Wurf aus dem Fallback (`post` bei Netzabbruch, `r.json()` bei nicht-JSON-Antwort)
+      // endet hier: die Live-Runde bleibt nie `pending`/`streaming` (D-08, T-61-17). Nur ein
+      // klassifizierter Fehler trägt eine Meldung (G1).
+      setResp({
+        ok: false,
+        status: e?.status ?? null,
+        retryAfterSeconds: e?.retryAfterSeconds ?? null,
+        error: typeof e?.kind === 'string' ? e.message : '',
+      })
+      if (!streamCompleted) session.discard()
     } finally {
       setLocalLoading(false)
     }
-  }, [additionalQuestion, currentFollowup, followups, agePointOptions, selectedAgePointIndex, agePointsRequestPayload, activeInterpretationId])
+  }, [
+    additionalQuestion, currentFollowup, maxFollowupsReached,
+    agePointOptions, selectedAgePointIndex, agePointsRequestPayload, activeInterpretationId, submitFollowup,
+    thread.reset, thread.bind,
+  ])
 
   const handleHistoryLoad = (interp) => {
     setActiveInterpretationId(interp.id)
-    const allMsgs = [...(interp.messages || [])].sort((a, b) => a.position - b.position)
-    let content = ''
-    let followupNum = 0
-    let pendingQuestion = null
-    for (const msg of allMsgs) {
-      if (msg.role === 'assistant') {
-        if (!content) {
-          content = msg.content
-        } else {
-          const prefix = pendingQuestion
-            ? `\n\n---\n\n**Zusatzfrage ${followupNum}:** ${pendingQuestion}\n\n`
-            : '\n\n---\n\n'
-          content += prefix + msg.content
-          pendingQuestion = null
-        }
-      } else if (msg.role === 'user' && msg.position > 1) {
-        followupNum++
-        pendingQuestion = msg.content
-      }
-    }
-    if (content) { setCachedSummary(content); setShowComputeSummary(true) }
-    const firstUserMsg = (interp.messages || []).find(m => m.role === 'user')
-    if (firstUserMsg?.content) setAdditionalQuestion(firstUserMsg.content)
-    const followupMsgs = (interp.messages || [])
-      .filter(m => m.role === 'user' && m.position > 1)
-      .sort((a, b) => a.position - b.position)
-    setFollowups(followupMsgs.map(m => ({ question: m.content })))
+    // Thread-Pfad: die Runden entstehen aus `role` + `position`; kein String-Aufbau und keine
+    // Vorbefüllung des optionalen Feldes (D-01/D-02).
+    thread.initFromHistory(interp.messages)
+    // Veralteten Erstantwort-Fehler verwerfen (sonst alter Fehlerkasten + zweiter Upsell-Link, D-15).
+    setResp((prev) => (prev && prev.ok === false ? null : prev))
+    setShowComputeSummary(true)
     setCurrentFollowup('')
     if (interp.interp_year && interp.interp_month && interp.interp_day) {
       const idx = agePointOptions.findIndex(ap =>
@@ -458,21 +473,22 @@ export default function AgePoints() {
     />
   ) : null
 
-  const computeSummaryText = (resp && resp.data && (resp.data.summary || resp.data.summary_html)) ? (resp.data.summary || resp.data.summary_html) : ''
-  const computeSummaryError = resp && resp.ok === false ? (resp.error || resp.data?.detail || 'Analyse konnte nicht geladen werden') : ''
-  const summaryError = computeSummaryError
-  const summaryText = computeSummaryError ? '' : (cachedSummary || computeSummaryText || (localLoading ? 'Analyse wird erstellt ...' : ''))
+  // Die eine Quelle der Erstfehler-Meldung (D-09): Detail bzw. Standardmeldung der Fehlerart,
+  // bei `429` plus Wiederfreigabezeile. `summaryErrorStatus` trägt den HTTP-Status getrennt,
+  // damit `InterpretationThread` den einen Upsell-Slot der Erstantwort ableiten kann (D-15).
+  const summaryError = formatStreamErrorMessage(resp)
+  const summaryErrorStatus = resp && resp.ok === false ? (resp.status ?? null) : null
 
   const pageState = {
     ...hookState,
-    loading: localLoading || chartLoading,
+    loading: localLoading || chartLoading || hookState.loading,
     chartImage,
     imageLoading: chartLoading,
     imageError: chartError,
     showSummary: showComputeSummary,
     setShowSummary: setShowComputeSummary,
-    summaryRef: localSummaryRef,
-    summaryError, summaryText,
+    summaryError,
+    summaryErrorStatus,
   }
 
   return (

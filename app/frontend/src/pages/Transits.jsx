@@ -8,7 +8,10 @@ import { usePersonSelection } from '../contexts/PersonSelectionContext'
 import { useLogoutCleanup } from '../utils/logoutCache'
 import { postWithSignal } from '../services/api'
 import { streamInterpret } from '../hooks/useInterpretationStream'
-import { streamFollowup, deleteInterpretation } from '../hooks/useInterpretations'
+import { deleteInterpretation } from '../hooks/useInterpretations'
+import { useFollowupManager } from '../hooks/useFollowupManager'
+import { useInterpretationThread } from '../hooks/useInterpretationThread'
+import { formatStreamErrorMessage } from '../utils/streamErrors'
 import { normalizeAdditionalQuestion } from '../utils/aiPrompt'
 import { formatDateTimeValue } from '../utils/dateTime'
 import { createPickerOptions } from '../utils/pickerLocale'
@@ -17,6 +20,15 @@ const sharedTransitsCache = new Map()
 const STORAGE_KEY = 'astronex_transits_payload'
 
 export default function Transits() {
+  // Sechste Seite am Thread (D-13): derselbe Hook wie die fünf Hook-Seiten, aber in diesem
+  // handgebauten `pageState` (D-08) — der volle `useInterpretationPage`-Umzug bleibt benannter
+  // Debt und wird hier nicht nachgeholt.
+  const thread = useInterpretationThread()
+  // Ort 3 von 3 (Ergebnis → Hook → handgebauter `pageState`): der Followup-Zustand kommt aus
+  // derselben Instanz wie bei den fünf Hook-Seiten. Der Alias hält die acht Bestandsstellen
+  // (`currentFollowup` lesen/setzen, Reset-Pfade, `fetchTransits`) unverändert am Leben.
+  const followupHooks = useFollowupManager()
+  const { currentFollowup, setCurrentFollowup } = followupHooks
   const [resp, setResp] = useState(null)
   const [loading, setLoading] = useState(false)
   const now = useMemo(() => new Date(), [])
@@ -45,15 +57,10 @@ export default function Transits() {
   const [imageLoading, setImageLoading] = useState(false)
   const [imageError, setImageError] = useState('')
   const [hydrated, setHydrated] = useState(false)
-  const [cachedSummary, setCachedSummary] = useState('')
   const [showSummary, setShowSummary] = useState(false)
   const [additionalQuestion, setAdditionalQuestion] = useState('')
   const [activeInterpretationId, setActiveInterpretationId] = useState(null)
   const [dropdownRefreshToken, setDropdownRefreshToken] = useState(0)
-  const [followups, setFollowups] = useState([])
-  const [currentFollowup, setCurrentFollowup] = useState('')
-  const followupBaseRef = useRef('')
-  const summaryRef = useRef(null)
   const imageUrlRef = useRef(null)
   const chartCacheRef = useRef(sharedTransitsCache)
   const revokeTimeoutRef = useRef(null)
@@ -256,12 +263,11 @@ export default function Transits() {
       setTtimezone(data.birth_timezone)
     }
     setActiveInterpretationId(null)
-    setCachedSummary('')
+    thread.reset()
     setShowSummary(false)
     setAdditionalQuestion('')
-    setFollowups([])
     setCurrentFollowup('')
-  }, [profile, selectedPerson])
+  }, [profile, selectedPerson, thread.reset])
 
   // Auto-fetch chart graphic
   useEffect(() => {
@@ -293,11 +299,11 @@ export default function Transits() {
     } else {
       setChartImage(null)
       if (!activeInterpretationIdRef.current) {
-        setCachedSummary('')
+        thread.reset()
       }
       fetchTransitGraphic()
     }
-  }, [authInitialized, hydrated, transitPayload, computeCacheKey, computeGraphicSize, displayChartBlob, fetchTransitGraphic, profile, selectedPerson])
+  }, [authInitialized, hydrated, transitPayload, computeCacheKey, computeGraphicSize, displayChartBlob, fetchTransitGraphic, profile, selectedPerson, thread.reset])
 
   // Selection change: clear chart and interpretation state
   useEffect(() => {
@@ -312,20 +318,18 @@ export default function Transits() {
     setChartImage(null)
     activeChartCacheKeyRef.current = null
     setImageError('')
-    setCachedSummary('')
+    thread.reset()
     setShowSummary(false)
-    setFollowups([])
     setCurrentFollowup('')
     revokeObjectUrlLater(previousUrl)
-  }, [selectedPerson?.id, profile?.id])
+  }, [selectedPerson?.id, profile?.id, thread.reset])
 
   // Initial mount clear
   useEffect(() => {
-    setCachedSummary('')
+    thread.reset()
     setShowSummary(false)
-    setFollowups([])
     setCurrentFollowup('')
-  }, [])
+  }, [thread.reset])
 
   const handleLogoutCleanup = useCallback(() => {
     const previousUrl = imageUrlRef.current
@@ -336,13 +340,14 @@ export default function Transits() {
     setImageLoading(false)
     activeChartCacheKeyRef.current = null
     setFilter('pluto,neptune,uranus,jupiter,saturn,mars,venus,merkur,sun,node,lilith,chiron')
-    setCachedSummary('')
+    // T-60-07: ohne diesen Reset stünden nach dem Logout die Runden des vorherigen Nutzers im DOM.
+    thread.reset()
     imageUrlRef.current = null
     revokeObjectUrlLater(previousUrl)
     if (typeof window !== 'undefined') {
       window.sessionStorage.removeItem(STORAGE_KEY)
     }
-  }, [])
+  }, [thread.reset])
   useLogoutCleanup(handleLogoutCleanup)
 
   useEffect(() => {
@@ -361,31 +366,12 @@ export default function Transits() {
 
     if (activeInterpretationId) {
       const normalizedFollowup = normalizeAdditionalQuestion(currentFollowup)
-      if (!normalizedFollowup || followups.length >= 10) return
-      setLoading(true)
+      if (!normalizedFollowup || thread.maxFollowupsReached) return
       setShowSummary(true)
-      followupBaseRef.current = cachedSummary
-      const questionText = normalizedFollowup
-      const questionNumber = followups.length + 1
-      const separatorPrefix = `\n\n---\n\n**Zusatzfrage ${questionNumber}:** ${questionText}\n\n`
-      let streamedText = ''
-      try {
-        await streamFollowup(activeInterpretationId, normalizedFollowup, {
-          onDelta: (chunk) => {
-            streamedText += chunk
-            setCachedSummary(followupBaseRef.current + separatorPrefix + streamedText)
-          },
-          onDone: (summary) => {
-            const finalText = summary || streamedText
-            setCachedSummary(followupBaseRef.current + separatorPrefix + finalText)
-            setFollowups(prev => [...prev, { question: questionText }])
-            setCurrentFollowup('')
-          },
-          onError: (err) => { setResp({ ok: false, error: err.message }) },
-        })
-      } finally {
-        setLoading(false)
-      }
+      // D-01/D-04: `submitFollowup` legt die Runde vor dem POST an, hält den Latch und lässt
+      // einen Fehler ausschließlich in der Runde; `403`/`429` stehen am Composer. Deshalb hier
+      // kein `setResp` und kein lokales `finally` mehr (der Hook führt `isFollowupLoading`).
+      await followupHooks.submitFollowup(activeInterpretationId, normalizedFollowup, { thread })
       return
     }
 
@@ -395,7 +381,10 @@ export default function Transits() {
 
     setLoading(true); setResp(null)
     setImageError('')
-    setCachedSummary('')
+    thread.reset()
+    // Der Stream gehört zum Kontext dieses Klicks: nach einem Personenwechsel, Logout oder
+    // dem Laden einer anderen Auswertung sind seine Rückrufe wirkungslos.
+    const session = thread.bind()
     setShowSummary(true)
     if (!cachedGraphic && !hasCurrentGraphic) {
       const previousUrl = imageUrlRef.current
@@ -407,57 +396,81 @@ export default function Transits() {
     } else {
       setImageLoading(false)
     }
+    // T-60-11 wird durch die Fehlerart ersetzt: ein Grafikfehler nach erfolgreichem `done`
+    // trägt kein `kind` und lässt die Runde stehen; verworfen wird nur ein klassifizierter
+    // Stream-Fehler (D-08/D-10).
+    // D-03: die Erstantwort-Runde steht ab dem Absenden — mit Frage, wenn eine optionale
+    // Zusatzfrage mitgeschickt wurde, sonst als Pending-Runde.
+    if (normalizedAdditionalQuestion) {
+      session.appendQuestion(normalizedAdditionalQuestion)
+    } else {
+      session.beginAnswer()
+    }
     try {
       let streamedSummary = ''
       let metaData = null
       await streamInterpret('/transits/stream', aiPayload, {
         onMeta: (data) => {
           metaData = data
-          setResp({ ok: true, data: { ...data, summary: streamedSummary } })
+          if (session.isLive()) setResp({ ok: true, data: { ...data, summary: streamedSummary } })
         },
         onSummaryDelta: (content) => {
           streamedSummary += content
-          setCachedSummary(streamedSummary)
-          setResp(prev => {
+          session.appendDelta(content)
+          if (session.isLive()) setResp(prev => {
             const baseData = prev?.data || metaData || {}
             return { ok: true, data: { ...baseData, summary: streamedSummary } }
           })
         },
         onDone: (summary) => {
           streamedSummary = summary || streamedSummary
-          setCachedSummary(streamedSummary)
-          setResp(prev => {
+          session.endAnswer(summary)
+          if (session.isLive()) setResp(prev => {
             const baseData = prev?.data || metaData || {}
             return { ok: true, data: { ...baseData, summary: streamedSummary } }
           })
         },
-        onSaved: (id) => setActiveInterpretationId(id),
+        onSaved: (id) => { if (session.isLive()) setActiveInterpretationId(id) },
       })
+
+      // Kontext gewechselt: keine Grafik des alten Kontexts mehr nachladen oder anzeigen.
+      if (!session.isLive()) return
 
       try {
         if (cachedGraphic) {
           if (!hasCurrentGraphic) displayChartBlob(cachedGraphic.blob)
           activeChartCacheKeyRef.current = cacheKey
-          setCachedSummary(streamedSummary || 'Kein Summary vorhanden')
           persistPayload(transitPayload)
         } else if (hasCurrentGraphic) {
           activeChartCacheKeyRef.current = cacheKey
-          setCachedSummary(streamedSummary || 'Kein Summary vorhanden')
           persistPayload(transitPayload)
         } else {
           await fetchTransitGraphic()
-          setCachedSummary(streamedSummary || 'Kein Summary vorhanden')
         }
       } catch (imgErr) {
         setImageError(imgErr.message || 'Graphic konnte nicht geladen werden')
       }
     } catch (e) {
-      setResp({ ok: false, error: e.message })
+      if (!session.isLive()) return
+      // Nur ein klassifizierter Fehler trägt eine Meldung; ein unklassifizierter Wurf trägt
+      // Browser-Rauschen, das nie als Detail erscheint (G1). Verworfen wird nach der Fehlerart,
+      // nicht nach einem Boolean — der Grafikzweig hat sein eigenes `catch` (D-08/D-10).
+      setResp({
+        ok: false,
+        status: e?.status ?? null,
+        retryAfterSeconds: e?.retryAfterSeconds ?? null,
+        error: typeof e?.kind === 'string' ? e.message : '',
+      })
+      if (e?.kind) session.discard()
     } finally {
       setLoading(false)
       setImageLoading(false)
     }
-  }, [additionalQuestion, currentFollowup, followups, transitPayload, computeGraphicSize, computeCacheKey, displayChartBlob, chartImage, persistPayload, activeInterpretationId])
+  }, [
+    additionalQuestion, currentFollowup, transitPayload, computeGraphicSize, computeCacheKey,
+    displayChartBlob, chartImage, persistPayload, activeInterpretationId, followupHooks.submitFollowup,
+    thread.reset, thread.bind,
+  ])
 
   // Pending auto-fetch from sessionStorage hydration
   useEffect(() => {
@@ -468,48 +481,27 @@ export default function Transits() {
     }
   }, [hydrated, fetchTransits])
 
-  const summaryError = resp && resp.ok === false ? (resp.error || resp.data?.detail || 'Analyse konnte nicht geladen werden') : ''
-  const baseSummary = resp && (resp.data && (resp.data.summary || resp.data.summary_html))
-    ? (resp.data.summary || resp.data.summary_html)
-    : 'Kein Summary vorhanden'
-  const summaryContent = cachedSummary || baseSummary
-  const summaryText = summaryError ? '' : (loading && !cachedSummary && !resp?.data?.summary ? '' : summaryContent)
+  // Die eine Quelle der Erstfehler-Meldung (D-09): Detail bzw. Standardmeldung der Fehlerart,
+  // bei `429` plus Wiederfreigabezeile. `summaryErrorStatus` trägt den HTTP-Status getrennt,
+  // damit `InterpretationThread` den einen Upsell-Slot der Erstantwort ableiten kann (D-15).
+  const summaryError = formatStreamErrorMessage(resp)
+  const summaryErrorStatus = resp && resp.ok === false ? (resp.status ?? null) : null
 
   const handleHistoryLoad = (interp) => {
     setActiveInterpretationId(interp.id)
-    const allMsgs = [...(interp.messages || [])].sort((a, b) => a.position - b.position)
-    let content = ''
-    let followupNum = 0
-    let pendingQuestion = null
-    for (const msg of allMsgs) {
-      if (msg.role === 'assistant') {
-        if (!content) {
-          content = msg.content
-        } else {
-          const prefix = pendingQuestion
-            ? `\n\n---\n\n**Zusatzfrage ${followupNum}:** ${pendingQuestion}\n\n`
-            : '\n\n---\n\n'
-          content += prefix + msg.content
-          pendingQuestion = null
-        }
-      } else if (msg.role === 'user' && msg.position > 1) {
-        followupNum++
-        pendingQuestion = msg.content
-      }
-    }
-    if (content) { setCachedSummary(content); setShowSummary(true) }
+    // D-01/D-13: die Runden entstehen direkt aus `role` + `position` — kein String-Aufbau und
+    // keine Vorbefüllung des optionalen Feldes. Transits liest damit wie die fünf Hook-Seiten
+    // aus derselben einen Anzeigequelle.
+    thread.initFromHistory(interp.messages)
+    // Veralteten Erstantwort-Fehler verwerfen (sonst alter Fehlerkasten + zweiter Upsell-Link, D-15).
+    setResp((prev) => (prev && prev.ok === false ? null : prev))
+    setShowSummary(true)
     if (interp.interp_year && interp.interp_month && interp.interp_day) {
       const y = interp.interp_year, m = interp.interp_month, d = interp.interp_day
       const hh = interp.interp_hour ?? 0, mm = interp.interp_minute ?? 0
       setTyear(y); setTmonth(m); setTday(d); setThour(hh); setTminute(mm); setTsecond(0)
       setTdatetimeLocal(formatDateTimeValue(y, m, d, hh, mm, 0))
     }
-    const firstUserMsg = (interp.messages || []).find(m => m.role === 'user')
-    if (firstUserMsg?.content) setAdditionalQuestion(firstUserMsg.content)
-    const followupMsgs = (interp.messages || [])
-      .filter(m => m.role === 'user' && m.position > 1)
-      .sort((a, b) => a.position - b.position)
-    setFollowups(followupMsgs.map(m => ({ question: m.content })))
     setCurrentFollowup('')
   }
 
@@ -527,7 +519,7 @@ export default function Transits() {
     datetimeLocal: bdatetimeLocal, setDatetimeLocal: setBdatetimeLocal,
     showAdvanced: false,
     setShowAdvanced: () => {},
-    cachedSummary, setCachedSummary,
+    thread,
     showSummary, setShowSummary,
     additionalQuestion, setAdditionalQuestion,
     activeInterpretationId, setActiveInterpretationId,
@@ -537,12 +529,15 @@ export default function Transits() {
     selectedPerson,
     startStream: null,
     isStreaming: false,
-    loading: loading || imageLoading,
+    loading: loading || imageLoading || followupHooks.isFollowupLoading,
     chartImage, imageLoading, imageError,
-    followups, setFollowups, currentFollowup, setCurrentFollowup,
-    maxFollowupsReached: followups.length >= 10,
-    summaryRef,
-    summaryError, summaryText,
+    currentFollowup, setCurrentFollowup,
+    submitFollowup: followupHooks.submitFollowup,
+    composerError: followupHooks.composerError,
+    followupCount: thread.followupCount,
+    maxFollowupsReached: thread.maxFollowupsReached,
+    summaryError,
+    summaryErrorStatus,
   }
 
   return (
@@ -578,10 +573,9 @@ export default function Transits() {
           const hh = date.getHours(); const mm = date.getMinutes(); const ss = date.getSeconds()
           if (y !== tyear || m !== tmonth || d !== tday) {
             setActiveInterpretationId(null)
-            setCachedSummary('')
+            thread.reset()
             setShowSummary(false)
             setAdditionalQuestion('')
-            setFollowups([])
             setCurrentFollowup('')
           }
           setTyear(y); setTmonth(m); setTday(d); setThour(hh); setTminute(mm); setTsecond(ss)

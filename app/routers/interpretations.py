@@ -13,6 +13,7 @@ from app import config as app_config
 from app.db.models.interpretations import UserInterpretation
 from app.db.session import get_session
 from app.routers.auth import _get_user_from_request, require_authenticated_user
+from app.routers._sse_utils import stream_error_event
 from app.schemas.interpretations import (
     FollowupMessageCreate,
     InterpretationCreate,
@@ -51,14 +52,14 @@ logger = logging.getLogger(__name__)
 #: |-----------------|--------------------|-----------------|-------|
 #: | Laie            | 4096               | 8192            | 9216  |
 #: | Fortgeschritten | 8192               | 12288           | 16384 |
-#: | Experte         | 9216               | 16384           | 20480 |
+#: | Experte         | 9216               | 32768           | 36864 |
 #:
 #: ``tests/test_followup_roles.py`` hält die Werte gegen die echten
 #: Konstruktor-Defaults beider Provider, damit sie nicht still darunter fallen.
 FOLLOWUP_OUTPUT_TOKENS: dict[str, int] = {
     "Laie": 9216,
     "Fortgeschritten": 16384,
-    "Experte": 20480,
+    "Experte": 36864,
 }
 
 
@@ -403,7 +404,7 @@ async def followup_message(
 
         except Exception as exc:
             logger.exception("Error streaming followup for interpretation %d", interpretation_id)
-            yield _sse_event("error", {"detail": str(exc)})
+            yield stream_error_event(exc)
         finally:
             db.close()
 

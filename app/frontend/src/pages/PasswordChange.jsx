@@ -106,6 +106,17 @@ export default function PasswordChange() {
 
   const toggleCurrent = (visible) => () => setShowCurrent(visible)
   const toggleNew = (visible) => () => setShowNew(visible)
+  // A5-02: Tastatur und Voice-Control lösen nur `click` aus (`detail === 0`) und schalten
+  // dauerhaft um; ein Zeiger-Klick hat `detail >= 1` und gehört zum Halten (mousedown/mouseup).
+  // Die früheren onKeyDown/onKeyUp-Handler hoben die Anzeige im selben Moment wieder auf.
+  const toggleCurrentOnClick = (e) => {
+    if (e.detail !== 0) return
+    setShowCurrent((visible) => !visible)
+  }
+  const toggleNewOnClick = (e) => {
+    if (e.detail !== 0) return
+    setShowNew((visible) => !visible)
+  }
 
   return (
     <main className="password-main">
@@ -137,14 +148,13 @@ export default function PasswordChange() {
                 className="password-reveal"
                 disabled={busy}
                 aria-label={showCurrent ? 'Aktuelles Passwort verbergen' : 'Aktuelles Passwort anzeigen'}
+                aria-pressed={showCurrent}
+                onClick={toggleCurrentOnClick}
                 onMouseDown={toggleCurrent(true)}
                 onMouseUp={toggleCurrent(false)}
                 onMouseLeave={toggleCurrent(false)}
                 onTouchStart={(e) => { e.preventDefault(); toggleCurrent(true)() }}
                 onTouchEnd={toggleCurrent(false)}
-                onKeyDown={toggleCurrent(true)}
-                onKeyUp={toggleCurrent(false)}
-                onBlur={toggleCurrent(false)}
               >
                 {showCurrent ? '🙈' : '👁️'}
               </button>
@@ -172,14 +182,13 @@ export default function PasswordChange() {
                 className="password-reveal"
                 disabled={busy}
                 aria-label={showNew ? 'Neues Passwort verbergen' : 'Neues Passwort anzeigen'}
+                aria-pressed={showNew}
+                onClick={toggleNewOnClick}
                 onMouseDown={toggleNew(true)}
                 onMouseUp={toggleNew(false)}
                 onMouseLeave={toggleNew(false)}
                 onTouchStart={(e) => { e.preventDefault(); toggleNew(true)() }}
                 onTouchEnd={toggleNew(false)}
-                onKeyDown={toggleNew(true)}
-                onKeyUp={toggleNew(false)}
-                onBlur={toggleNew(false)}
               >
                 {showNew ? '🙈' : '👁️'}
               </button>

@@ -13,10 +13,11 @@ through one of the following entry points:
 
 | Environment | Base URL | Notes |
 |-------------|----------|-------|
-| Local development (direct) | `http://localhost:8000` | uvicorn `--host 0.0.0.0 --port 8000` |
-| Via nginx (production) | `https://www.astro-magister.de/api/` | nginx rewrites `/api/<path>` → `/<path>` and proxies to the API container |
+| Inside the Docker network | `http://api:8000` | uvicorn `--host 0.0.0.0 --port 8000` (`--reload` with `DEBUG=true`, `--workers 4` otherwise). `docker/docker-compose.yml` does **not** publish port 8000 to the host — only nginx (`80`/`443`) and PostgreSQL (`5433`) are published |
+| Local development (uvicorn outside Docker) | `http://localhost:8000` | Only when uvicorn is started on the host; this is the default target of the Vite proxy |
+| Via nginx (production) | `https://www.astro-magister.de/api/` | nginx rewrites `/api/<path>` → `/<path>` and proxies to `http://api:8000` |
 | Via nginx (local HTTPS) | `https://<SERVER_NAME>/api/` | see `docker/nginx.https.conf.template` |
-| Vite dev proxy | `http://localhost:5173/api/<path>` | `app/frontend/vite.config.js` proxies the single prefix `/api/` to `http://localhost:8000` and strips it (`rewrite: path => path.replace(/^\/api/, '')`), byte-identical to nginx `location /api/`. There are no per-feature prefixes; the same proxy object is used by `server` and `preview` |
+| Vite dev proxy | `http://<frontend-host>:5173/api/<path>` | `app/frontend/vite.config.js` proxies the single prefix `/api/` to `VITE_PROXY_TARGET` (default `http://localhost:8000`; the `frontend` container sets `http://api:8000`) and strips it (`rewrite: path => path.replace(/^\/api/, '')`), byte-identical to nginx `location ^~ /api/`. There are no per-feature prefixes; the same proxy object is used by `server` and `preview` |
 
 The nginx `/api/` location strips the `/api` prefix (`rewrite ^/api/(.*)$ /$1 break;`),
 so a request to `https://www.astro-magister.de/api/planets` reaches the API as `POST /planets`.
@@ -24,7 +25,7 @@ Only `/sitemap.xml` is *not* stripped by nginx: it is proxied explicitly to
 `http://api:8000/sitemap.xml`. Theme requests use `/api/theme/...` and are rewritten like every
 other API path; there is no separate `/theme/` location any more.
 
-<!-- VERIFY: Production host `https://www.astro-magister.de` is configured in docker/nginx.*.conf.template (server_name `__SERVER_NAME__`, redirect to `https://www.astro-magister.de`), but the live DNS/TLS state cannot be verified from the repository. -->
+<!-- VERIFY: Production host `https://www.astro-magister.de` is not hardcoded in the repository: docker/nginx.*.conf.template use `server_name __SERVER_NAME__` (from `NGINX_SERVER_NAME`) and redirect apex hosts to `https://__CANONICAL_HOST__` (from `NGINX_CANONICAL_HOST`, placeholder `www.yourdomain.com` in .env.example). The live hostname and DNS/TLS state cannot be verified from the repository. -->
 
 The OpenAPI docs are disabled in production configuration (`docs_url=None`, `redoc_url=None`,
 `openapi_url=None` in `app/main.py`).
@@ -55,7 +56,13 @@ is enabled (default on).
   call revokes the old refresh token and issues a new one. `REFRESH_TOKEN_EXPIRE_SECONDS`
   sets only the refresh cookie `max_age` in `app/routers/auth.py`, not the token validity.
 - Access tokens presented via header *or* cookie are validated; blacklisted `jti` values
-  (after logout) are rejected.
+  (after logout) are rejected, and a token without `jti` is never accepted.
+- Tokens are signed and verified with PyJWT.
+- **Session invalidation by password change**: once `user_profiles.password_changed_at` is
+  set, every access token whose `iat` is older than that timestamp is rejected with `401`
+  (a token without `iat` counts as old). The timestamp is written by a forced password
+  change (see below) and by the admin reset `POST /auth/users/{user_id}/password` (when the
+  user has a profile row), which also revokes all refresh tokens of that user (`admin_set_password()` in `app/services/auth.py`).
 
 ### Auth flow
 
@@ -73,6 +80,26 @@ is enabled (default on).
    clears cookies. `POST /auth/logout-refresh` only revokes the refresh token and clears cookies
    (no access-token blacklist).
 
+### Forced password change (`password_change_required`)
+
+An account whose profile carries `must_change_password = true` is locked until the password is
+changed. The flag is set on the bootstrap admin account `admin`, which the API creates on a
+fresh database from `ADMIN_PASSWORD` (`_bootstrap_admin()` in `app/services/db_init.py`).
+
+- Every endpoint guarded by `require_authenticated_user` — and therefore also every admin
+  endpoint, because `require_admin_user` builds on it — answers
+  `403 {"detail": "password_change_required"}` while the lock is active.
+- The optional-auth wiki reads (`optional_user` in `app/routers/wiki.py`) resolve the user via
+  `_get_user_from_request`, which treats a locked account as anonymous.
+- Four endpoints stay reachable (they depend on `get_current_user` without the lock, or need
+  no session at all): `GET /auth/profile` (its response carries `must_change_password`),
+  `POST /auth/change-password`, `POST /auth/logout`, `POST /auth/logout-refresh`.
+- A successful **forced** change clears the flag, sets `password_changed_at` in the same
+  commit (invalidating all older access tokens), revokes every refresh token of the account
+  and sets a fresh access/refresh cookie pair on the response. The response body carries no
+  tokens (`{"status": "ok"}`), so Bearer-only clients must log in again. A normal (unforced)
+  password change has none of these side effects.
+
 ### Authorization levels
 
 - **Authenticated** — any logged-in user. Most calculation and interpretation endpoints.
@@ -80,7 +107,8 @@ is enabled (default on).
   questions (`POST /interpretations/{id}/messages`); raised AI daily limit.
 - **Admin** (`isadmin`) — required for user management, audit logs, cache, theme, and wiki
   write endpoints. Admin endpoints are protected by the `require_admin_user` dependency
-  (returns `403 Forbidden` for non-admins, `401` when unauthenticated).
+  (returns `403 Forbidden` for non-admins, `401` when unauthenticated, and
+  `403 password_change_required` for a locked account).
 
 ## Endpoints overview
 
@@ -89,7 +117,7 @@ is enabled (default on).
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
 | GET | `/` | API name/version info | No |
-| GET | `/health` | Health check; reports `status: ok` or `degraded` plus font accessibility | No |
+| GET | `/health` | Health check: `status` (`ok`/`degraded`), `timestamp`, `font_accessible: true` (only when the font is readable), and `warnings[]` when degraded — a missing `Astro-Nex.ttf` font or admin-bootstrap problems from the bootstrap report (e.g. the stable code `bootstrap_admin_failed`) | No |
 | GET | `/sitemap.xml` | XML sitemap for SEO (wiki entries + static pages) | No |
 
 ### Authentication & accounts (`app/routers/auth.py`, `app/routers/persons.py`)
@@ -100,10 +128,10 @@ is enabled (default on).
 | POST | `/auth/login` | Login, returns JWT pair and sets cookies | No |
 | POST | `/auth/refresh` | Refresh access token (rotates refresh token) | No |
 | POST | `/auth/logout-refresh` | Revoke refresh token + clear cookies | No |
-| POST | `/auth/logout` | Blacklist access token, revoke refresh tokens, clear cookies | Bearer/cookie |
+| POST | `/auth/logout` | Blacklist access token, revoke refresh tokens, clear cookies (reachable while locked) | Bearer/cookie |
 | GET | `/auth/roles` | List available roles | Bearer |
-| POST | `/auth/change-password` | Change own password | Bearer |
-| GET | `/auth/profile` | Get own profile | Bearer |
+| POST | `/auth/change-password` | Change own password (`old_password`, `new_password`); reachable while locked, a forced change reissues the auth cookies | Bearer |
+| GET | `/auth/profile` | Get own profile incl. `must_change_password` (reachable while locked) | Bearer |
 | PUT | `/auth/profile` | Update own profile | Bearer |
 | GET | `/auth/persons` | List saved persons | Bearer |
 | POST | `/auth/persons` | Create a person (power user only) | Bearer (power) |
@@ -113,7 +141,7 @@ is enabled (default on).
 | GET | `/auth/users` | List users (`query`, `limit`, `offset`) | Admin |
 | GET | `/auth/users/{user_id}` | Get user by ID | Admin |
 | PUT | `/auth/users/{user_id}` | Update user (username, role, flags) | Admin |
-| POST | `/auth/users/{user_id}/password` | Set user password | Admin |
+| POST | `/auth/users/{user_id}/password` | Set user password; invalidates that user's existing access tokens and revokes all refresh tokens | Admin |
 | DELETE | `/auth/users/{user_id}` | Delete user | Admin |
 | DELETE | `/auth/users/cleanup-empty-profile` | Delete users with empty profiles older than `older_than_months` (default 1) | Admin |
 | GET | `/auth/audit-log` | Auth audit log (`query`, `event_type`, `success`, `limit`, `offset`) | Admin |
@@ -227,6 +255,8 @@ No AI call and no second calculation path.
 
 ### Locations (`app/routers/locations.py`)
 
+Requires authentication (router-level `require_authenticated_user`).
+
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/locations/countries?lang=de|en|es|ca` | List countries with localized names (falls back to `Accept-Language` header, default `de`) |
@@ -235,11 +265,15 @@ No AI call and no second calculation path.
 
 ### Timezone (`app/routers/timezone.py`)
 
+Requires authentication (router-level `require_authenticated_user`).
+
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/tzfromcoords?lat=&lon=&timestamp=` | IANA timezone name + UTC offset seconds for coordinates |
 
 ### Interpretations (`app/routers/interpretations.py`, prefix `/interpretations`)
+
+Requires authentication (router-level `require_authenticated_user`).
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -270,6 +304,7 @@ No AI call and no second calculation path.
 | DELETE | `/wiki/entries/{entry_id}` | Delete entry | Admin |
 | POST | `/wiki/entries/{entry_id}/generate-text` | Generate/update entry content via AI | Admin |
 | POST | `/wiki/entries/refresh-slugs` | Backfill missing entry slugs | Admin |
+| GET | `/wiki/by-slug/{slug}` | Get entry by its unique slug (`<name>-<entry_id>`); declared before the two-segment route so it is not swallowed by it | No |
 | GET | `/wiki/{category_slug}/{entry_slug}` | Get entry by public URL slugs | No |
 | GET | `/wiki/relations` | List entry-to-entry relations | No |
 | POST | `/wiki/relations` | Create relation | Admin |
@@ -296,7 +331,8 @@ No AI call and no second calculation path.
 | GET | `/wiki/cover-preview` | Rendered WebP for `glyph`/`bg`/`fg` (`variant=full\|tile`), writes nothing | Admin |
 | GET | `/wiki/cover-suggestion` | Glyph suggestion from title/category (`{glyph, name}`) | Admin |
 | POST | `/wiki/cover-bulk-apply` | Apply the suggestion to up to 100 entries of a category without an image (`{checked, updated, skipped, remaining, stamp}`) | Admin |
-| POST | `/wiki/build` | Trigger the external Astro wiki build (`http://wiki-builder:9000/build`) | Admin |
+| POST | `/wiki/build` | Trigger the external Astro wiki build (`http://wiki-builder:9000/build`, request timeout 260 s); `502` with the builder's error text on a failed build, `504` on timeout, `503` when unreachable | Admin |
+| GET | `/static/wiki-covers/{filename}` | Cover WebP (`<32 hex>.webp`), render-on-miss fallback behind nginx (`app/routers/covers.py`); not under `/api` | No |
 
 The build and curation rows all hang on the same server-side definition of "public"
 (`public_entry_criteria()` in `app/services/wiki.py`). `GET /wiki/build-entries` is **public on
@@ -313,18 +349,18 @@ the request carries no session: private or inactive entries are omitted from lis
 `ispublic = false` is an anonymous-visibility boundary, not a confidentiality boundary between
 registered users.
 
-**Redis outage (fail-closed).** The `Auth: No` column above is not weakened by an outage: a
-session is still not required. Four of the five reads are listed as their own table row —
-`GET /wiki/entries`, `GET /wiki/entries/{entry_id}`, `GET /wiki/{category_slug}/{entry_slug}` and
-`GET /wiki/page-entries`; the fifth, `GET /wiki/by-slug/{slug}`, is named in the D-14 paragraph
-above and has no row of its own. If a request to one of these optional-auth reads nevertheless
-carries a session (access cookie or bearer token), the JWT blacklist is checked; while Redis is
+**Valkey outage (fail-closed).** The `Auth: No` column above is not weakened by an outage: a
+session is still not required. This applies to the five optional-auth reads listed above —
+`GET /wiki/entries`, `GET /wiki/entries/{entry_id}`, `GET /wiki/by-slug/{slug}`,
+`GET /wiki/{category_slug}/{entry_slug}` and `GET /wiki/page-entries`. If a request to one of
+these optional-auth reads nevertheless
+carries a session (access cookie or bearer token), the JWT blacklist is checked; while the store is
 unreachable it answers `503` with `Retry-After` and the fixed message
 `Authentifizierung ist vorübergehend nicht verfügbar` instead of the anonymous view. An anonymous
 request to the same URL still answers `200`. `/chart-data` is not an optional-auth path (its
 router hangs on `require_authenticated_user`), so its `503` is the ordinary fail-closed rule.
 Operator view: `docs/CONFIGURATION.md`, section
-`Operator notes: Redis failure behaviour (fail-closed auth)`.
+`Operator notes: Valkey failure behaviour (fail-closed auth)`.
 
 #### Artikelbilder (Cover)
 
@@ -353,7 +389,7 @@ answers with `Cache-Control: private, max-age=60`.
 | PUT | `/auth/admin/theme-settings` | Save theme (validates all 12 signs, archives previous) | Admin |
 | POST | `/auth/admin/theme-settings/restore` | Restore previous theme from archive | Admin |
 | GET | `/api/theme/settings` | Public theme palette (used by the public site) | No |
-| GET | `/api/theme/glyph/sign/{index}?opacity=&padding=` | Zodiac sign glyph PNG (index 0–11), cached | No |
+| GET | `/api/theme/glyph/sign/{index}?opacity=&padding=` | Zodiac sign glyph PNG (index 0–11, otherwise `422`), served from the in-memory cache only (`404` "Glyph not in cache" for an unrendered `opacity`/`padding` combination) | No |
 | GET | `/api/theme/glyph/planet/{index}` | Not implemented (always 404) | No |
 | GET | `/api/theme/glyph/background` | Not implemented (always 404) | No |
 
@@ -618,25 +654,27 @@ The API uses standard HTTP status codes. Errors are returned as
 |--------|---------|
 | `400` | Validation or calculation error (e.g. invalid planet data, house computation fails above the Arctic Circle, weak password, captcha failed, `target_year` precedes `birth_year`) |
 | `401` | Missing/invalid/blacklisted access token, invalid credentials, invalid/expired refresh token (`WWW-Authenticate: Bearer` header set) |
-| `403` | Authenticated but not allowed: non-admin on admin endpoints, non-power-user on `POST /auth/persons` or follow-up questions, non-power-user on `/horoscope` AI interpretation |
+| `403` | Authenticated but not allowed: non-admin on admin endpoints, non-power-user on `POST /auth/persons` or follow-up questions, non-power-user on `/horoscope` AI interpretation; `password_change_required` for a locked account on every endpoint behind `require_authenticated_user` (see [Forced password change](#forced-password-change-password_change_required)) |
 | `404` | Resource not found (user, person, location, wiki entry/section/category, interpretation, glyph) |
 | `422` | Pydantic request validation failure (missing field, out-of-range value) |
 | `423` | Account temporarily locked after too many failed logins (with `Retry-After` header) |
 | `429` | Rate limit exceeded — login/register/refresh or AI daily quota (with `Retry-After` header) |
 | `500` | Internal server error / unexpected calculation failure |
-| `503` | Wiki build server unreachable (`/wiki/build`); or the auth store unreachable while `REDIS_URL` is set — every auth path and blacklist read answers `503` with `Retry-After` and `Authentifizierung ist vorübergehend nicht verfügbar` (fail-closed, `app/services/auth_store.py`) |
+| `502` | Upstream failure: AI provider call failed on `POST /age-points`; wiki builder answered with an error on `POST /wiki/build` (`Wiki build failed: …`) |
+| `503` | Wiki build server unreachable (`/wiki/build`); or the auth store unreachable while `VALKEY_URL` is set — every auth path and blacklist read answers `503` with `Retry-After` and `Authentifizierung ist vorübergehend nicht verfügbar` (fail-closed, `app/services/auth_store.py`) |
+| `504` | Wiki build timed out (`POST /wiki/build`) |
 
 Note: several detail strings are German (auth rate limits, captcha, power-user messages,
-theme messages, age-point errors). `POST /age-points` returns `502` when the AI provider
-call fails.
+theme messages, age-point errors).
 
 ## Rate limits
 
 ### Authentication rate limits (`app/services/auth_security.py`)
 
 Values are configurable via environment variables; defaults shown. Limits are keyed per
-client IP (trusted proxies via `TRUSTED_PROXIES`, default the nginx container IP
-`172.28.0.15`).
+client IP (trusted proxies via `TRUSTED_PROXIES`, code default the nginx container IP
+`172.28.0.15`; `docker/docker-compose.yml` derives it as `${NETWORK_IP_PREFIX:-172.28.0}.15`).
+`X-Real-IP` is only honoured when the direct peer is a trusted proxy.
 
 | Scope | Default limit | Window | Exceeded → |
 |-------|---------------|--------|-----------|
@@ -657,8 +695,8 @@ quota (`check_ai_rate_limit`, scope `ai:<context_type>`), reset at UTC midnight:
 - Exceeding the quota returns `429` with a German `detail` (see
   `build_ai_rate_limit_error_detail`) and `Retry-After`.
 
-Responses are cached per prompt+system-prompt combination (local in-memory or Redis via
-`REDIS_URL` / `PERPLEXITY_CACHE_BACKEND`); cached answers do not consume the daily quota.
+Responses are cached per prompt+system-prompt combination (local in-memory or Valkey via
+`VALKEY_URL` / `PERPLEXITY_CACHE_BACKEND`); cached answers do not consume the daily quota.
 
 ### Nginx
 

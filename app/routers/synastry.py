@@ -23,14 +23,12 @@ from app.services.ephemeris import calc_ut as _calc_ut
 from app.services.planet_names import get_planet_name
 from app.static.zodiac_names import get_zodiac_name
 from app.static.aspect_names import get_aspect_english_by_index
-from astronex.chart import Chart
+from app.services.astro_env import Chart, ensure_orbs
 from app.services.horoscope_graphics import draw_chart_png
-import astronex.chart as chart_module
-from astronex.config import ORBS as CONFIG_ORBS
 
 from app.db.models.users import UserPerson
 
-from app.routers._sse_utils import missing_chart_data_event
+from app.routers._sse_utils import missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["synastry"], dependencies=[Depends(require_authenticated_user)])
@@ -322,10 +320,7 @@ def _calculate_synastry_response(
         })
     chart_b.planets = [e['longitude'] for e in planet_entries_b]
 
-    if not getattr(chart_module, 'orbs', None):
-        chart_module.orbs.extend([
-            CONFIG_ORBS['lum'], CONFIG_ORBS['normal'], CONFIG_ORBS['short'], CONFIG_ORBS['far'], CONFIG_ORBS['useless']
-        ])
+    ensure_orbs()
 
     temp_chart = Chart()
     temp_chart.planets = chart_a.planets + chart_b.planets
@@ -652,7 +647,7 @@ async def get_synastry_stream(payload: SynastryRequest, request: Request):
 
         except Exception as exc:
             logger.exception("Error streaming /synastry/stream")
-            yield f"event: error\ndata: {__import__('json').dumps({'detail': str(exc)}, ensure_ascii=False)}\n\n"
+            yield stream_error_event(exc)
 
     return StreamingResponse(
         event_stream(),

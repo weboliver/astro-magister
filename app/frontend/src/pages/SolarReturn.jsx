@@ -4,13 +4,15 @@ import { useInterpretationPage } from '../hooks/useInterpretationPage'
 import { useLogoutCleanup } from '../utils/logoutCache'
 import { postWithSignal } from '../services/api'
 import { streamInterpret } from '../hooks/useInterpretationStream'
-import { streamFollowup } from '../hooks/useInterpretations'
+import { formatStreamErrorMessage } from '../utils/streamErrors'
 import { normalizeAdditionalQuestion } from '../utils/aiPrompt'
 
 const sharedSolarReturnCache = new Map()
 const STORAGE_KEY = 'astronex_solar_return_payload'
 
 export default function SolarReturn() {
+  // SolarReturn ist der zweite lokale Streaming-Pfad: Umschalter und alle vier Reset-Stellen
+  // (Person/Profil, Logout, Target-Year, Stream-Start) liegen im selben Schnitt (60-04).
   const hookState = useInterpretationPage({
     graphicEndpoint: '/solar-return/graphic',
     cacheKeyPrefix: 'solar-return',
@@ -21,8 +23,6 @@ export default function SolarReturn() {
   const [graphicError, setGraphicError] = useState('')
   const [targetYear, setTargetYear] = useState(new Date().getFullYear())
   const [hydrated, setHydrated] = useState(false)
-  const followupBaseRef = useRef('')
-  const localSummaryRef = useRef(null)
   const chartCacheRef = useRef(sharedSolarReturnCache)
   const graphicAbortRef = useRef(null)
   const activeChartCacheKeyRef = useRef(null)
@@ -38,12 +38,15 @@ export default function SolarReturn() {
     timezone, setTimezone, latitude, setLatitude, longitude, setLongitude,
     datetimeLocal, setDatetimeLocal,
     resp, setResp,
-    cachedSummary, setCachedSummary, showSummary, setShowSummary,
+    showSummary, setShowSummary,
     additionalQuestion, setAdditionalQuestion,
     activeInterpretationId, setActiveInterpretationId,
     dropdownRefreshToken, setDropdownRefreshToken,
     isNarrow,
-    followups, setFollowups, currentFollowup, setCurrentFollowup,
+    currentFollowup, setCurrentFollowup,
+    maxFollowupsReached,
+    submitFollowup,
+    thread,
   } = hookState
 
   const availableTargetYears = useMemo(() => {
@@ -93,11 +96,12 @@ export default function SolarReturn() {
     setGraphicSrc('')
     setGraphicError('')
     setHydrated(false)
-    setCachedSummary('')
+    // T-60-12: ohne diesen Reset stünden nach dem Logout die Runden des vorherigen Nutzers im DOM.
+    thread.reset()
     if (typeof window !== 'undefined') window.sessionStorage.removeItem(STORAGE_KEY)
     try { if (graphicAbortRef.current) graphicAbortRef.current.abort() } catch (e) { }
     graphicAbortRef.current = null
-  }, [])
+  }, [thread.reset])
   useLogoutCleanup(handleLogoutCleanup)
 
   useEffect(() => {
@@ -143,12 +147,11 @@ export default function SolarReturn() {
     }
     if (data.birth_timezone) setTimezone(data.birth_timezone)
     setActiveInterpretationId(null)
-    setCachedSummary('')
+    thread.reset()
     setShowSummary(false)
     setAdditionalQuestion('')
-    setFollowups([])
     setCurrentFollowup('')
-  }, [profile, selectedPerson])
+  }, [profile, selectedPerson, thread.reset])
 
   useEffect(() => {
     if (!availableTargetYears.length) return
@@ -211,29 +214,12 @@ export default function SolarReturn() {
     const normalizedAdditionalQuestion = normalizeAdditionalQuestion(additionalQuestion)
     if (activeInterpretationId) {
       const normalizedFollowup = normalizeAdditionalQuestion(currentFollowup)
-      if (!normalizedFollowup || followups.length >= 10) return
-      setLocalLoading(true)
+      if (!normalizedFollowup || maxFollowupsReached) return
       setShowSummary(true)
-      followupBaseRef.current = cachedSummary
-      const questionText = normalizedFollowup
-      const questionNumber = followups.length + 1
-      const separatorPrefix = `\n\n---\n\n**Zusatzfrage ${questionNumber}:** ${questionText}\n\n`
-      let streamedText = ''
-      try {
-        await streamFollowup(activeInterpretationId, normalizedFollowup, {
-          onDelta: (chunk) => {
-            streamedText += chunk
-            setCachedSummary(followupBaseRef.current + separatorPrefix + streamedText)
-          },
-          onDone: (summary) => {
-            const finalText = summary || streamedText
-            setCachedSummary(followupBaseRef.current + separatorPrefix + finalText)
-            setFollowups(prev => [...prev, { question: questionText }])
-            setCurrentFollowup('')
-          },
-          onError: (err) => { setResp({ ok: false, error: err.message }) },
-        })
-      } finally { setLocalLoading(false) }
+      // D-01/D-04: `submitFollowup` legt die Runde vor dem POST an, hält den Latch und lässt
+      // einen Fehler ausschließlich in der Runde; `403`/`429` stehen am Composer. Deshalb hier
+      // kein `setResp` und kein lokales `finally` mehr (der Hook führt `isFollowupLoading`).
+      await submitFollowup(activeInterpretationId, normalizedFollowup, { thread })
       return
     }
 
@@ -246,7 +232,10 @@ export default function SolarReturn() {
 
     setLocalLoading(true); setResp(null)
     setGraphicError('')
-    setCachedSummary('')
+    thread.reset()
+    // Der Stream gehört zum Kontext dieses Klicks: nach einem Personenwechsel, Logout oder
+    // dem Laden einer anderen Auswertung sind seine Rückrufe wirkungslos.
+    const session = thread.bind()
     setShowSummary(true)
 
     try {
@@ -257,41 +246,48 @@ export default function SolarReturn() {
 
       let streamedSummary = ''
       let metaData = null
+
+      // D-03: die Erstantwort-Runde steht ab dem Absenden — mit Frage, wenn eine optionale
+      // Zusatzfrage mitgeschickt wurde, sonst als Pending-Runde.
+      if (normalizedAdditionalQuestion) {
+        session.appendQuestion(normalizedAdditionalQuestion)
+      } else {
+        session.beginAnswer()
+      }
+
       await streamInterpret('/solar-return/stream', payload, {
         onMeta: (data) => {
           metaData = data
-          setResp({ ok: true, data: { ...data, summary: streamedSummary } })
+          if (session.isLive()) setResp({ ok: true, data: { ...data, summary: streamedSummary } })
         },
         onSummaryDelta: (content) => {
           streamedSummary += content
-          setCachedSummary(streamedSummary)
-          setResp(prev => {
+          session.appendDelta(content)
+          if (session.isLive()) setResp(prev => {
             const baseData = prev?.data || metaData || {}
             return { ok: true, data: { ...baseData, summary: streamedSummary } }
           })
         },
         onDone: (summary) => {
           streamedSummary = summary || streamedSummary
-          setCachedSummary(streamedSummary)
-          setResp(prev => {
+          session.endAnswer(summary)
+          if (session.isLive()) setResp(prev => {
             const baseData = prev?.data || metaData || {}
             return { ok: true, data: { ...baseData, summary: streamedSummary } }
           })
         },
-        onSaved: (id) => setActiveInterpretationId(id),
+        onSaved: (id) => { if (session.isLive()) setActiveInterpretationId(id) },
       })
+
+      // Kontext gewechselt: keine Grafik des alten Kontexts mehr nachladen oder anzeigen.
+      if (!session.isLive()) return
 
       if (cachedGraphic) {
         if (!hasCurrentGraphic) displayGraphic(cachedGraphic.graphic)
         activeChartCacheKeyRef.current = cacheKey
-        setCachedSummary(cachedGraphic.summary || streamedSummary)
-        if (!cachedGraphic.summary) {
-          chartCacheRef.current.set(cacheKey, { ...cachedGraphic, summary: streamedSummary || 'Kein Summary vorhanden' })
-        }
         persistPayload(currentPayload)
       } else if (hasCurrentGraphic) {
         activeChartCacheKeyRef.current = cacheKey
-        setCachedSummary(streamedSummary || 'Kein Summary vorhanden')
         persistPayload(currentPayload)
       } else {
         const ratio = (typeof window !== 'undefined' && window.devicePixelRatio) ? window.devicePixelRatio : 1
@@ -311,9 +307,7 @@ export default function SolarReturn() {
               reader.onerror = reject
               reader.readAsDataURL(blob)
             })
-            const summaryText = streamedSummary || 'Kein Summary vorhanden'
             chartCacheRef.current.set(cacheKey, { graphic: base64 })
-            setCachedSummary(summaryText)
             const currentKey = computeCacheKey(currentPayload)
             if (currentKey === cacheKey) {
               displayGraphic(base64)
@@ -327,26 +321,42 @@ export default function SolarReturn() {
         }
       }
     } catch (e) {
-      setResp({ ok: false, error: e.message })
+      if (!session.isLive()) return
+      // Nur ein klassifizierter Fehler trägt eine Meldung: ein unklassifizierter Wurf trägt
+      // bloß Browser-Rauschen, das nie als Detail erscheint — `formatStreamErrorMessage` fällt
+      // dann auf die Standardmeldung zurück (G1). Verworfen wird nach der Fehlerart: der
+      // Grafikzweig läuft im selben `try`, ein `imgErr` nach erfolgreichem `done` hat kein
+      // `kind` und lässt die Runde stehen (D-08/D-10).
+      setResp({
+        ok: false,
+        status: e?.status ?? null,
+        retryAfterSeconds: e?.retryAfterSeconds ?? null,
+        error: typeof e?.kind === 'string' ? e.message : '',
+      })
+      if (e?.kind) session.discard()
+    } finally {
+      setLocalLoading(false)
     }
-    setLocalLoading(false)
-  }, [additionalQuestion, currentFollowup, followups, currentPayload, computeCacheKey, graphicSrc, displayGraphic, persistPayload, activeInterpretationId])
+  }, [
+    additionalQuestion, currentFollowup, maxFollowupsReached, currentPayload, computeCacheKey,
+    graphicSrc, displayGraphic, persistPayload, activeInterpretationId, submitFollowup,
+    thread.reset, thread.bind,
+  ])
 
-  const summaryError = resp && resp.ok === false ? (resp.error || resp.data?.detail || 'Analyse konnte nicht geladen werden') : ''
-  const baseSummary = resp && (resp.data && (resp.data.summary || resp.data.summary_html))
-    ? (resp.data.summary || resp.data.summary_html)
-    : 'Kein Summary vorhanden'
-  const summaryContent = cachedSummary || baseSummary
-  const summaryText = summaryError ? '' : (localLoading && !cachedSummary && !resp?.data?.summary ? '' : summaryContent)
+  // Die eine Quelle der Erstfehler-Meldung (D-09): Detail bzw. Standardmeldung der Fehlerart,
+  // bei `429` plus Wiederfreigabezeile. `summaryErrorStatus` trägt den HTTP-Status getrennt,
+  // damit `InterpretationThread` den einen Upsell-Slot der Erstantwort ableiten kann (D-15).
+  const summaryError = formatStreamErrorMessage(resp)
+  const summaryErrorStatus = resp && resp.ok === false ? (resp.status ?? null) : null
 
   const pageState = {
     ...hookState,
-    loading: localLoading,
+    loading: localLoading || hookState.loading,
     chartImage: graphicSrc,
     imageLoading: false,
     imageError: graphicError,
-    summaryRef: localSummaryRef,
-    summaryError, summaryText,
+    summaryError,
+    summaryErrorStatus,
   }
 
   return (
@@ -374,10 +384,9 @@ export default function SolarReturn() {
         onChange={e => {
           setTargetYear(Number(e.target.value))
           setActiveInterpretationId(null)
-          setCachedSummary('')
+          thread.reset()
           setShowSummary(false)
           setAdditionalQuestion('')
-          setFollowups([])
           setCurrentFollowup('')
         }}
         style={{ padding: '4px 4px', marginBottom: 6 }}

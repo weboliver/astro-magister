@@ -103,7 +103,7 @@ export SWISS_EPHE_PATH="$PWD/astronex/resources"
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-Note: interactive API docs are disabled — `app/main.py` creates the FastAPI app with `docs_url=None`, `redoc_url=None`, `openapi_url=None` (lines 116–118), so `/docs` returns 404.
+Note: interactive API docs are disabled — `app/main.py` creates the FastAPI app with `docs_url=None`, `redoc_url=None`, `openapi_url=None` (lines 122–124), so `/docs` returns 404.
 
 ### Frontend
 
@@ -260,7 +260,7 @@ curl -X POST 'http://localhost:8000/houses?latitude=48.8566&longitude=2.3522' \
 ```bash
 curl -X POST http://localhost:8000/age-points \
   -H "Content-Type: application/json" \
-  -d '{"year":1990,"month":6,"day":15,"hour":10,"minute":30,"kind":"radix"}`
+  -d '{"year":1990,"month":6,"day":15,"hour":10,"minute":30,"kind":"radix"}'
 ```
 
 ### Fixed stars
@@ -300,7 +300,7 @@ curl -X POST http://localhost:8000/horoscope \
 ```bash
 curl -X POST http://localhost:8000/transits \
   -H "Content-Type: application/json" \
-  -d '{"birthday": {"year":1990,"month":6,"day":15,"hour":10,"minute":30,"second":0}, "birth_location": {"latitude":48.0,"longitude":11.0}, "transitdate": {"year":2026,"month":1,"day":26,"hour":12,"minute":0,"second":0}, "transit_location": {"latitude":48.0,"longitude":11.0}, "groupby":"aspect"}`
+  -d '{"birthday": {"year":1990,"month":6,"day":15,"hour":10,"minute":30,"second":0}, "birth_location": {"latitude":48.0,"longitude":11.0}, "transitdate": {"year":2026,"month":1,"day":26,"hour":12,"minute":0,"second":0}, "transit_location": {"latitude":48.0,"longitude":11.0}, "groupby":"aspect"}'
 ```
 
 ### Diagnostic
@@ -383,11 +383,12 @@ Swiss Ephemeris documentation: https://github.com/aloistr/swisseph/blob/master/r
 - **Huber-method astrology** — radix charts, primary directions (`astronex/directions.py`), zodiac calculations (`astronex/zodiac.py`), age points and solar returns.
 - **Swiss Ephemeris 2025 engine** — the `pysw`/`_pysw.so` C extension (built from `ext/ext64`) powers every calculation, on desktop and API alike.
 - **GTK3 desktop app** — `astronex/` with Cairo chart rendering (`astronex/drawing/`), multi-tab GUI (`astronex/gui/`), and print/PDF/PNG output (`astronex/surfaces/`).
-- **FastAPI REST API** — routers in `app/routers/` for date/time conversion, planet positions, houses, ascendant, fixed stars, nodes, synastry, transits, interpretations, auth, locations, timezone, persons, wiki, theme, glyphs, and more.
+- **FastAPI REST API** — routers in `app/routers/` for date/time conversion, planet positions, houses, ascendant, fixed stars, nodes, synastry, transits, interpretations, auth, locations, timezone, persons, wiki, theme, glyphs, and more (FastAPI 0.165.0, Pydantic 2.14.4, pydantic-core 2.50.5, starlette 1.10.0).
 - **React/Vite web frontend** — `app/frontend/` SPA (React 18 + Vite 7, Node 24) with Playwright end-to-end tests.
-- **PostgreSQL + Redis** — SQLAlchemy models with Alembic migrations, seeded via `scripts/docker_init_postgres.sh`.
+- **PostgreSQL + Valkey** — SQLAlchemy models with Alembic migrations, seeded via `scripts/docker_init_postgres.sh`.
 - **Authentication & roles** — JWT auth via `fastapi-users`, bcrypt password hashing, admin/power-user roles.
-- **AI-assisted interpretations** — pluggable chat providers (`app/services/providers/`): Mistral and Perplexity, with Redis-backed caching.
+- **AI-assisted interpretations** — pluggable chat providers: Mistral (`app/services/providers/`) and Perplexity (`app/services/perplexity.py`), with a response cache (in-process by default, Valkey via `PERPLEXITY_CACHE_BACKEND=redis`).
+- **Chat thread with Composer** — rounds are derived from `role` + `position`; every round streams live into the thread, the Composer is the card footer outside the scroll area, follow-up questions (Folgefragen) keep the history, and each round gets exactly one screen-reader announcement.
 - **Built-in wiki** — categorized wiki entries with a dedicated `wiki-builder` container (Astro 7).
 - **Fixed star support** — optional `sefstars.txt` download enables fixed star calculations.
 - **Let's Encrypt HTTPS** — automated certificate issuance and renewal for the nginx reverse proxy.
@@ -411,7 +412,7 @@ Astronex combines three frontends around one Swiss Ephemeris core, with the API 
                         │  api (FastAPI/uvicorn, :8000)                    │
                         │    │  routers → services → SQLAlchemy            │
                         │    ▼                                             │
-                        │  db (PostgreSQL 16, host :5433)  ◄─  redis (7)   │
+                        │  db (PostgreSQL 18.7, :5433)  ◄─  valkey (9.2.1) │
                         └──────────────────────────────────────────────────┘
 
   GTK desktop app (python nex.py) ──► pysw / _pysw.so (Swiss Ephemeris)
@@ -420,4 +421,10 @@ Astronex combines three frontends around one Swiss Ephemeris core, with the API 
 - **Desktop app** (`astronex/`) runs standalone: it talks to Swiss Ephemeris directly and stores charts in SQLite/PostgreSQL under `~/.astronex`.
 - **Backend** (`app/`) exposes the same calculations as a REST API. `app/main.py` registers routers, CORS, request logging, and a performance monitor; `app/routers/` handle HTTP; `app/services/` hold business logic and external integrations; `app/db/` provides SQLAlchemy models and request-scoped sessions.
 - **Frontend** (`app/frontend/`) is a React SPA routed with `react-router` 7. In development, Vite proxies exactly one prefix — everything under `/api/` — to the backend (`VITE_PROXY_TARGET`, default `http://localhost:8000`) and strips it. In production, Nginx serves the built assets and routes `/api/` to the API container.
-- **Infrastructure** (`docker/`) wires `db`, `redis`, `api`, `frontend`, `wiki-builder`, and `nginx` together. The API runs Alembic migrations on startup (respecting `MIGRATE_IF_EMPTY_ONLY`/`FORCE_MIGRATIONS`) and seeds users/locations when `SEED_USERS`/`SEED_LOCATIONS` are set.
+- **Infrastructure** (`docker/`) wires `db`, `valkey`, `api`, `frontend`, `wiki-builder`, and `nginx` together. The API runs Alembic migrations on startup (respecting `MIGRATE_IF_EMPTY_ONLY`/`FORCE_MIGRATIONS`) and seeds users/locations when `SEED_USERS`/`SEED_LOCATIONS` are set.
+
+---
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.

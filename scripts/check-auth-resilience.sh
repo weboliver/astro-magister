@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Prüfskript der Auth-Resilienz (Phase 49, D-23) — der MUTIERENDE Beleg gegen den laufenden
 # Compose-Stack. Es ist die Ausnahme unter den Prüfern: alle anderen lesen nur, dieses Skript
-# stoppt und startet den redis-Service. Die API bleibt dabei stehen.
+# stoppt und startet den valkey-Service. Die API bleibt dabei stehen.
 #
 # Öffentlicher Vertrag (wörtlich wie scripts/check-container-hardening.sh):
 #   Exit 0 — alle Prüfungen grün; letzte Zeile "ALLE PRÜFUNGEN GRÜN".
 #   Exit 1 — mindestens eine Abweichung; letzte Zeile "<n> Prüfung(en) rot".
 #   Exit 2 — die Prüfung ist gar nicht möglich: curl fehlt, /api/health antwortet nicht mit 200,
-#            BYPASS_CAPTCHA ist nicht true, redis antwortet nicht mit PONG, oder `stop redis` ist
+#            BYPASS_CAPTCHA ist nicht true, valkey antwortet nicht mit PONG, oder `stop valkey` ist
 #            selbst gescheitert. Exit 2 ist Vorbedingung, nicht Befund.
 #
 # Bewusst `set -uo pipefail` OHNE `-e`: ein Prüfer muss nach einem Fehlschlag weiterlaufen, sonst
@@ -18,11 +18,11 @@
 # zitierbar.
 #
 # Reihenfolge ist bindend (Pitfall 10): erst registrieren, einloggen und ausloggen (Blacklist
-# schreiben), DANN redis stoppen. Würde während des Ausfalls ausgeloggt, fände der Blacklist-Teil
+# schreiben), DANN valkey stoppen. Würde während des Ausfalls ausgeloggt, fände der Blacklist-Teil
 # keinen entwerteten Token. Die drei Vorbedingungen laufen vor dem ersten mutierenden Schritt
-# (Pitfall 12); der `trap` steht vor dem ersten `stop` und startet redis in JEDEM Fall wieder —
+# (Pitfall 12); der `trap` steht vor dem ersten `stop` und startet valkey in JEDEM Fall wieder —
 # auch bei Befund, Fehler oder Abbruch. Verwendet werden ausschließlich `stop` und `start` des
-# redis-Service; ein Neustart der API oder ein Neubau der Container findet hier nicht statt.
+# valkey-Service; ein Neustart der API oder ein Neubau der Container findet hier nicht statt.
 #
 # Wegwerf-Daten (D-25, AGENTS.md § "Nie mit Daten testen, die die KI nicht selbst erzeugt hat"):
 # Das Skript legt seinen Nutzer selbst an (resilience_probe_<zeitstempel>_<pid>) und baut ihn auf
@@ -36,7 +36,7 @@
 # Auswertung ohne JSON-Werkzeug (auf diesem Host ist keines installiert): Statuscode über
 # `curl -w '%{http_code}'`, Header über grep/sed, der Access-Token über die Cookie-Jar-Datei
 # unter einem mktemp-Verzeichnis. Ausgegeben werden nur Statuscodes, Header-Werte, der gemessene
-# Redis-Key und die generierte username — keine Tokens, keine Passwörter, keine .env-Inhalte.
+# Valkey-Key und die generierte username — keine Tokens, keine Passwörter, keine .env-Inhalte.
 #
 # Aufruf:
 #   scripts/check-auth-resilience.sh
@@ -72,7 +72,7 @@ finish() {
   exit 1
 }
 
-log "Prüfe die Auth-Resilienz des Stacks unter ${BASE_URL} (mutierend: redis stop/start)"
+log "Prüfe die Auth-Resilienz des Stacks unter ${BASE_URL} (mutierend: valkey stop/start)"
 
 # ---------------------------------------------------------------------------
 # Vorbedingungen — jeder Abbruch hier ist Exit 2, kein Befund. Keine davon mutiert etwas.
@@ -103,12 +103,12 @@ if [ "$captcha_bypass" != "true" ]; then
 fi
 ok "Vorbedingung: BYPASS_CAPTCHA=${captcha_bypass}"
 
-redis_ping=$(docker exec astronex-redis redis-cli ping 2>/dev/null | tr -d '\r')
-if [ "$redis_ping" != "PONG" ]; then
-  log "FEHLER: docker exec astronex-redis redis-cli ping -> '${redis_ping:-<leer>}' (erwartet PONG)."
+valkey_ping=$(docker exec astronex-valkey valkey-cli ping 2>/dev/null | tr -d '\r')
+if [ "$valkey_ping" != "PONG" ]; then
+  log "FEHLER: docker exec astronex-valkey valkey-cli ping -> '${valkey_ping:-<leer>}' (erwartet PONG)."
   exit 2
 fi
-ok "Vorbedingung: docker exec astronex-redis redis-cli ping -> ${redis_ping}"
+ok "Vorbedingung: docker exec astronex-valkey valkey-cli ping -> ${valkey_ping}"
 
 # Gemessener API-Modus statt Behauptung (Pitfall 11): dieser Stack läuft mit DEBUG=true und damit
 # im --reload-Zweig mit EINEM Worker; die Vier-Worker-Zeile aus docker/docker-compose.yml gilt nur
@@ -182,21 +182,21 @@ JAR="$RUN_DIR/cookies.txt"
 LAST_HDR_FILE="$RUN_DIR/last_headers"
 LAST_BODY_FILE="$RUN_DIR/last_body"
 
-redis_stopped=0
+valkey_stopped=0
 user_created=0
-# Reihenfolge im Trap ist bindend: redis zuerst (der Stack steht wieder, bevor irgendetwas anderes
+# Reihenfolge im Trap ist bindend: valkey zuerst (der Stack steht wieder, bevor irgendetwas anderes
 # passiert), dann der Wegwerf-Abbau, zuletzt das Temp-Verzeichnis. `|| true` beim Cleanup, damit
-# ein fehlgeschlagener DELETE weder den Redis-Start noch den Exit-Code des Abbruchs verändert.
-restore_redis() {
-  if [ "$redis_stopped" -eq 1 ]; then
-    log "trap: starte redis wieder (das Skript endet vor dem regulären start)"
-    "${COMPOSE[@]}" start redis >/dev/null 2>&1 || true
-    redis_stopped=0
+# ein fehlgeschlagener DELETE weder den Valkey-Start noch den Exit-Code des Abbruchs verändert.
+restore_valkey() {
+  if [ "$valkey_stopped" -eq 1 ]; then
+    log "trap: starte valkey wieder (das Skript endet vor dem regulären start)"
+    "${COMPOSE[@]}" start valkey >/dev/null 2>&1 || true
+    valkey_stopped=0
   fi
   cleanup_throwaway_user || true
   rm -rf "$RUN_DIR"
 }
-trap restore_redis EXIT
+trap restore_valkey EXIT
 trap 'exit 130' INT TERM
 
 # http_request <methode> <pfad> [curl-Argumente …] — gibt nur den Statuscode aus. Header-Block und
@@ -276,15 +276,15 @@ fi
 # bloßes login:ip:* auch einen Key eines anderen Clients oder — kurz nach Mitternacht — den des
 # Vortags liefern könnte. Der Login von eben hat den Key geschrieben.
 TODAY=$(date -u +%Y%m%d)
-measured_key=$(docker exec astronex-redis redis-cli --scan --pattern "login:ip:*:${TODAY}" 2>/dev/null | head -n1 | tr -d '\r')
+measured_key=$(docker exec astronex-valkey valkey-cli --scan --pattern "login:ip:*:${TODAY}" 2>/dev/null | head -n1 | tr -d '\r')
 if [ -z "$measured_key" ]; then
-  bad "kein Redis-Key login:ip:*:${TODAY} nach dem Login gefunden — die Key-Form ist nicht belegt"
+  bad "kein Valkey-Key login:ip:*:${TODAY} nach dem Login gefunden — die Key-Form ist nicht belegt"
 else
-  key_ttl=$(docker exec astronex-redis redis-cli ttl "$measured_key" 2>/dev/null | tr -d '\r')
+  key_ttl=$(docker exec astronex-valkey valkey-cli ttl "$measured_key" 2>/dev/null | tr -d '\r')
   if printf '%s' "$measured_key" | grep -Eq '^login:ip:[^:]+:[0-9]{8}$'; then
-    ok "Redis-Key login:ip:*:${TODAY} -> ${measured_key}"
+    ok "Valkey-Key login:ip:*:${TODAY} -> ${measured_key}"
   else
-    bad "Redis-Key hat nicht die Form login:ip:<subject>:<YYYYMMDD> (gemessen: ${measured_key})"
+    bad "Valkey-Key hat nicht die Form login:ip:<subject>:<YYYYMMDD> (gemessen: ${measured_key})"
   fi
   case "$key_ttl" in
     ''|*[!0-9]*) bad "TTL von ${measured_key} ist keine positive Ganzzahl (gemessen: '${key_ttl}')" ;;
@@ -308,15 +308,15 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Ausfall: redis stoppen. Erst nach erfolgreichem stop wird redis_stopped gesetzt — scheitert der
+# Ausfall: valkey stoppen. Erst nach erfolgreichem stop wird valkey_stopped gesetzt — scheitert der
 # stop, ist das eine Vorbedingungsverletzung (Exit 2), kein Befund.
 # ---------------------------------------------------------------------------
-log "Stoppe den redis-Service (die API bleibt stehen)"
-if "${COMPOSE[@]}" stop redis >/dev/null 2>&1; then
-  redis_stopped=1
-  ok "redis gestoppt"
+log "Stoppe den valkey-Service (die API bleibt stehen)"
+if "${COMPOSE[@]}" stop valkey >/dev/null 2>&1; then
+  valkey_stopped=1
+  ok "valkey gestoppt"
 else
-  log "FEHLER: 'stop redis' ist gescheitert — der Stack ist unverändert, das ist keine Messung."
+  log "FEHLER: 'stop valkey' ist gescheitert — der Stack ist unverändert, das ist keine Messung."
   exit 2
 fi
 
@@ -375,14 +375,14 @@ case "$blacklisted_outage" in
 esac
 
 # ---------------------------------------------------------------------------
-# Erholung (SC 2): redis starten, dann pollen — ohne die API neu zu starten.
+# Erholung (SC 2): valkey starten, dann pollen — ohne die API neu zu starten.
 # ---------------------------------------------------------------------------
-log "Starte den redis-Service wieder (die API wurde nicht neu gestartet)"
-if "${COMPOSE[@]}" start redis >/dev/null 2>&1; then
-  redis_stopped=0
-  ok "redis gestartet"
+log "Starte den valkey-Service wieder (die API wurde nicht neu gestartet)"
+if "${COMPOSE[@]}" start valkey >/dev/null 2>&1; then
+  valkey_stopped=0
+  ok "valkey gestartet"
 else
-  bad "'start redis' ist gescheitert — der trap versucht es beim Beenden erneut"
+  bad "'start valkey' ist gescheitert — der trap versucht es beim Beenden erneut"
 fi
 
 # Der Poll nutzt /api/auth/refresh mit ungültigem Token (30/300 s) statt Login (5/900 s), damit

@@ -214,12 +214,18 @@ export const routes = [
     // Erzwungene Passwortänderung (D-12/P-12): Geschwister-Route der `/`-AppShell-Route, nicht
     // Kind — sonst kämen Menü und Footer mit. Der Layout-Wrapper liegt außen, damit auch der
     // Ladezustand des Guards im `.password-layout` sitzt.
+    //
+    // WR-07: Die Boundary sitzt am **Elternobjekt**, nicht am `index`-Kind — so fängt sie auch
+    // einen Fehler des `RequireAccess`-Guards. Ohne sie lief ein fehlgeschlagenes Lazy-Load der
+    // Seite (etwa ein veralteter Chunk nach einem Deploy) in die React-Router-Standardseite,
+    // ohne den einen Reload der Recovery.
     path: pages.passwordChange.path.slice(1),
     element: (
       <div className="password-layout">
         <RequireAccess level={guardLevel(pages.passwordChange)} />
       </div>
     ),
+    ErrorBoundary: ChunkErrorBoundary,
     children: [{ index: true, ...toRoute(pages.passwordChange) }],
   },
 ]

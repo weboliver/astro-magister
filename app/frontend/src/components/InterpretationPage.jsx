@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { MarkdownRenderer } from './MarkdownRenderer'
 import Flatpickr from 'react-flatpickr'
 import 'flatpickr/dist/flatpickr.css'
 import '../styles/tz.css'
@@ -13,10 +12,13 @@ import { formatDateTimeValue } from '../utils/dateTime'
 import { createPickerOptions } from '../utils/pickerLocale'
 import { LoadingSpinner } from './LoadingSpinner'
 import { ErrorMessage } from './ErrorMessage'
-import { PoweruserNoticeLink } from './PoweruserNotice'
+import { PoweruserNoticeLink, BMC_LINK } from './PoweruserNotice'
+import { COMPOSER_TEXT } from '../utils/streamErrors'
 import { usePageFrame } from '../routing/pageFrame'
 import { loadWikiLinks } from '../services/wikiLinks'
 import { useChartData } from '../hooks/useChartData'
+import { formatDegreeMinute, formatOrb, chartDataGroupHasRows } from '../utils/chartDataFormat'
+import InterpretationThread from './InterpretationThread'
 
 /**
  * Link-Darstellung der Auswertung. Der Ruhezustand liegt vollständig in der Klasse
@@ -40,15 +42,83 @@ const wikiLinkComponents = {
   },
 }
 
-function FollowupTextarea({ value, onChange, isPoweruser, loading, disabled: isDisabled, maxLength, placeholder, followupNumber }) {
+/**
+ * Composer-Fuß der Thread-Karte (D-01/D-02/D-06): ein `<form>` mit genau einem Senden-Knopf,
+ * der außerhalb des `overflow` der Scrollfläche steht. Der sichtbare Text bleibt „Auswertung
+ * vertiefen"; der Zugangsname beginnt mit ihm und ergänzt den D-01-Zusatz. Label, Feld und
+ * `for`/`id` sind verbunden; der Hinweis-Slot steht immer im DOM (hier noch leer), damit
+ * `aria-describedby` später nie ins Leere zeigt. Draft-Sync, Slice und Blur bleiben wörtlich
+ * aus `FollowupTextarea` erhalten. Keine Inline-Styles — Aussehen ausschließlich über
+ * `.interp-*` (das PDF klont `innerHTML` der Druckwurzel, D-05/60).
+ * @param {Object} props
+ * @param {string} props.value - Aktueller Text aus dem Seiten-State
+ * @param {(value: string) => void} props.onChange - Setter der Seite
+ * @param {boolean} props.isPoweruser - Poweruser-Status des Profils
+ * @param {boolean} props.loading - Laufender Stream der Seite
+ * @param {boolean} props.limitReached - 10er-Grenze erreicht
+ * @param {number} props.maxLength - Zeichenlimit aus `ADDITIONAL_QUESTION_MAX_LENGTH`
+ * @param {string} props.placeholder - Platzhaltertext
+ * @param {number} props.followupNumber - Label-Nummer (`followupCount + 1`)
+ * @param {() => void} props.onInterpret - Bestands-Sendepfad der Seite (ohne Event-Parameter)
+ * @param {{status: number, message: string}|null} props.composerError - Abgelehnter Versand (61)
+ * @param {boolean} props.showComposerErrorLink - `403`-Upsell-Link am Fehlerblock
+ * @param {boolean} props.showUpsellLink - Nur dann trägt der Upsell-Satz seinen BMC-Link
+ * @param {{current: boolean}|null} [props.focusNewestRef] - Fokuskanal (D-14/D-22): Der
+ *   Submit-Pfad setzt ihn, wenn der Fokus im Formular liegt und gleich verschwindet
+ * @returns {JSX.Element} Formular mit Feld, Meta-Zeile, Fehlerblock und Senden
+ */
+function ComposerForm({
+  value,
+  onChange,
+  isPoweruser,
+  loading,
+  limitReached,
+  maxLength,
+  placeholder,
+  followupNumber,
+  onInterpret,
+  composerError,
+  showComposerErrorLink,
+  showUpsellLink,
+  focusNewestRef = null,
+}) {
   const [draft, setDraft] = useState(value)
   const ref = useRef(null)
+  const formRef = useRef(null)
+  // D-11 (Fokusverlust nach `403`/`429`): programmatisches Fokusziel des abgelehnten Versands.
+  // Der Block ist `tabIndex={-1}` — kein Tab-Ziel, aber per Skript fokussierbar.
+  const errorRef = useRef(null)
+  // Merkt, ob beim letzten Render schon ein Fehler stand. Der Effekt hängt am **Übergang**
+  // „kein Fehler → Fehler" (UI-SPEC § 2 Regel 2), nicht am Render; der Startwert ist der
+  // Mount-Zustand, damit ein bereits stehender Fehler beim (Wieder-)Einhängen keinen Fokus klaut.
+  const hadComposerErrorRef = useRef(Boolean(composerError))
+  const inputId = 'interp-composer-input'
+  // Benannter Sperrgrund (D-04/D-17, UI-SPEC § 3 Z3/Z4/Z5): Feld und Knopf folgen derselben
+  // Ableitung. Ein leeres Feld ist kein Grund — dort bleibt das Feld aktiv und nur der
+  // Senden-Knopf ist gesperrt (Z1).
+  const isDisabled = !isPoweruser || limitReached || loading
+  // Genau ein sichtbarer Grund, Priorität Upsell > 10er-Grenze > Streaming (D-17).
+  const hint = !isPoweruser
+    ? COMPOSER_TEXT.hintUpsell
+    : limitReached
+      ? COMPOSER_TEXT.hintLimit
+      : loading
+        ? COMPOSER_TEXT.hintStreaming
+        : ''
+  // `aria-describedby` nur, solange ein Grund vorliegt — der Slot selbst steht immer im DOM.
+  const describedBy = hint ? 'interp-composer-hint' : undefined
+  // Dieselbe Bedingung deaktiviert den Knopf und schützt den Submit-Pfad (Klick wie Enter).
+  const canSend = !isDisabled && draft.trim() !== ''
 
   useEffect(() => {
-    if (document.activeElement !== ref.current) {
+    // Nach einem Enter-Versand liegt der Fokus im Feld, nicht auf dem Knopf: `submitFollowup`
+    // leert den Seiten-State synchron, der Effekt überspränge das Leeren sonst und der
+    // gesendete Text bliebe stehen (während `onInterpret` bereits `''` liest). Ein gesperrtes
+    // Feld kann nicht getippt werden — dort ist Überschreiben gefahrlos.
+    if (document.activeElement !== ref.current || isDisabled) {
       setDraft(value)
     }
-  }, [value])
+  }, [value, isDisabled])
 
   const handleChange = useCallback((e) => {
     const v = e.target.value.slice(0, maxLength)
@@ -57,37 +127,112 @@ function FollowupTextarea({ value, onChange, isPoweruser, loading, disabled: isD
   }, [maxLength, onChange])
 
   const handleBlur = useCallback(() => {
-    onChange(draft.slice(0, maxLength))
-  }, [draft, onChange, maxLength])
+    // WR-06: Ein reiner Fokuswechsel ist keine Textänderung. `onChange` ist der gewrappte
+    // `setCurrentFollowup` aus `useFollowupManager` und leert `composerError`; riefe der Blur ihn
+    // unbedingt, verschwände der `403`-Block samt „Buy me a coffee"-Link schon beim `mousedown`
+    // des Links (das blurrt das Feld vor dem `mouseup`) und der Klick verpuffte. Der Guard ist
+    // ein Vergleich, kein Timer und kein Flag; ein tatsächlich geänderter Entwurf geht weiterhin
+    // durch denselben Pfad.
+    if (draft.slice(0, maxLength) !== value) onChange(draft.slice(0, maxLength))
+  }, [draft, onChange, maxLength, value])
+
+  // D-11: Nach einem `403`/`429` fällt der Fokus auf `body` — die abgelehnte Runde war das
+  // Fokusziel und verschwindet mit `dropLastRound`. Der Schutz des Submit-Pfads hängt an
+  // `loading` und greift dort nicht, weil die Ablehnung `loading` nie setzt. Nur wenn der Fokus
+  // wirklich auf `body` liegt, holt dieser Effekt ihn an die Aktionsstelle; liegt er im Feld
+  // (Enter-Versand) oder in einem anderen Steuerelement, bleibt er unangetastet. Kein
+  // `role`/`aria-live` am Ziel — die Ansage macht die innere `ErrorMessage`, eine zweite
+  // Live-Region wäre eine Doppelansage (UI-SPEC § 2 Regel 3).
+  useEffect(() => {
+    const hadError = hadComposerErrorRef.current
+    hadComposerErrorRef.current = Boolean(composerError)
+    if (!composerError || hadError) return
+    if (document.activeElement === document.body) errorRef.current?.focus()
+  }, [composerError])
+
+  // Genau ein Sendepfad für Klick und Enter: preventDefault zuerst, danach der Bestands-Handler
+  // — die Seiten-Handler sind `async () => …` ohne Event-Parameter und rufen kein
+  // `preventDefault()`; ein nackter Handler am `<form>` löste den nativen GET-Submit aus.
+  const handleSubmit = useCallback((event) => {
+    event.preventDefault()
+    if (!canSend) return
+    // D-14/D-22: Liegt der Fokus im Formular (Feld per Enter, Senden-Knopf per Tab + Leertaste),
+    // verschwindet dieses Ziel gleich, weil `loading` Feld und Knopf im selben Render sperrt.
+    // Ein deaktiviertes Element ist nicht fokussierbar — der Browser setzt den Fokus auf `body`.
+    // Deshalb fragt der Pfad das ganze Formular und nicht nur das Textfeld: sonst verlöre ein
+    // Tastaturnutzer, der den Knopf auslöst, genau den Fokus, den D-14 schließen will.
+    if (focusNewestRef && formRef.current?.contains(document.activeElement)) {
+      focusNewestRef.current = true
+    }
+    onInterpret()
+  }, [canSend, focusNewestRef, onInterpret])
+
+  // Enter sendet nur ohne Modifikator und ohne laufende IME-Komposition; `keyCode 229` ist der
+  // Safari-Fallback (P-8). `requestSubmit()` läuft durch dieselbe `onSubmit`-Funktion und den
+  // synchronen `useRef`-Latch in `useFollowupManager`.
+  const handleKeyDown = useCallback((event) => {
+    if (event.key !== 'Enter') return
+    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (!canSend) return
+    event.preventDefault()
+    event.currentTarget.form?.requestSubmit()
+  }, [canSend])
 
   return (
-    <div style={{ marginTop: 12 }}>
-      <label><b>Zusatzfrage {followupNumber}</b> {isPoweruser ? <span style={{ color: '#c00' }}>*</span> : null}</label>
+    <form className="interp-composer" data-testid="interp-composer" noValidate ref={formRef} onSubmit={handleSubmit}>
+      <label className="interp-composer-label" htmlFor={inputId}>Zusatzfrage {followupNumber}</label>
       <textarea
         ref={ref}
+        id={inputId}
+        className="interp-composer-input"
+        data-testid="interp-composer-input"
         value={draft}
         onChange={handleChange}
         onBlur={handleBlur}
+        onKeyDown={handleKeyDown}
         maxLength={maxLength}
         rows={3}
+        enterKeyHint="send"
         placeholder={placeholder}
-        style={{ width: '100%', resize: 'vertical' }}
         disabled={isDisabled}
+        aria-describedby={describedBy}
       />
-      {!isPoweruser && (
-        <div style={{ marginTop: 4, color: '#c00', fontSize: 12 }}>Zusatzfragen sind nur für zahlende Mitglieder verfügbar. <a href="https://buymeacoffee.com/shinengakic" target="_blank" rel="noopener noreferrer">Buy me a coffee</a>.</div>
-      )}
-      {isPoweruser && <div style={{ marginTop: 4, color: '#577', fontSize: 12, textAlign: 'right' }}>{draft.length}/{maxLength}</div>}
-    </div>
+      <div className="interp-composer-meta">
+        <p className="interp-composer-hint" id="interp-composer-hint" data-testid="interp-composer-hint">
+          {hint}
+          {!isPoweruser && showUpsellLink === true ? (
+            <> <a href={BMC_LINK} target="_blank" rel="noopener noreferrer">Buy me a coffee</a>.</>
+          ) : null}
+        </p>
+        <span className="interp-composer-count" data-testid="interp-composer-count">{draft.length}/{maxLength}</span>
+      </div>
+      {composerError ? (
+        <div
+          className="interp-composer-feedback"
+          data-testid="interp-composer-error"
+          data-error-status={composerError.status}
+          ref={errorRef}
+          tabIndex={-1}
+        >
+          <ErrorMessage message={composerError.message} />
+          {showComposerErrorLink ? <PoweruserNoticeLink /> : null}
+        </div>
+      ) : null}
+      <div className="interp-composer-actions">
+        <button
+          type="submit"
+          className="interp-composer-send"
+          data-testid="interp-composer-send"
+          aria-label={COMPOSER_TEXT.sendAria}
+          aria-describedby={describedBy}
+          disabled={!canSend}
+        >
+          {COMPOSER_TEXT.send}
+        </button>
+      </div>
+    </form>
   )
-}
-
-function formatDegreeMinute(degree, minute) {
-  return `${degree}°${String(minute).padStart(2, '0')}'`
-}
-
-function formatOrb(orb) {
-  return `${Number(orb).toFixed(1).replace('.', ',')}°`
 }
 
 /**
@@ -100,7 +245,7 @@ function ChartDataGroup({ group, showLabel }) {
   const planets = Array.isArray(group?.planets) ? group.planets : []
   const aspects = Array.isArray(group?.aspects) ? group.aspects : []
   const houses = Array.isArray(group?.houses) ? group.houses : []
-  if (!planets.length && !aspects.length && !houses.length) return null
+  if (!chartDataGroupHasRows(group)) return null
 
   const suffix = showLabel ? <span className="app-visually-hidden"> — {group.label}</span> : null
 
@@ -246,11 +391,18 @@ export default function InterpretationPage({
     loading: chartDataLoading,
     error: chartDataError,
     retry: retryChartData,
+    loadForPrint: loadChartDataForPrint,
   } = useChartData({ chartType, payload: chartDataPayload })
 
   const chartToggleRef = useRef(null)
   const chartPanelRef = useRef(null)
   const chartCloseRef = useRef(null)
+  // Druckwurzel für `printInterpretationAsPdf`: sie hält den einen Render-Pfad
+  // (`InterpretationThread`). Die Anzeige liest ausschließlich den Thread.
+  const printRef = useRef(null)
+  // Der eine Fokuskanal für „verschwindendes Fokusziel" (D-14/D-22): Composer und „Erneut
+  // senden" setzen ihn, der Thread löst ihn im Wachstums-Zweig auf das neueste `<li>` ein.
+  const focusNewestRef = useRef(false)
 
   // Escape schließt nur bei offenem Kasten. Der Fokus geht nur dann zurück auf den Toggle,
   // wenn er im Kasten war — lag er außerhalb, bleibt er unverändert (UI-SPEC § Zustands- und
@@ -275,7 +427,6 @@ export default function InterpretationPage({
     hour, setHour, minute, setMinute, second, setSecond,
     latitude, setLatitude, longitude, setLongitude,
     timezone, setTimezone, datetimeLocal, setDatetimeLocal,
-    cachedSummary, setCachedSummary,
     showSummary, setShowSummary,
     additionalQuestion, setAdditionalQuestion,
     activeInterpretationId, setActiveInterpretationId,
@@ -286,20 +437,26 @@ export default function InterpretationPage({
     startStream, isStreaming,
     loading,
     chartImage, imageLoading, imageError,
-    followups, setFollowups, currentFollowup, setCurrentFollowup,
-    maxFollowupsReached,
-    summaryRef,
-    summaryError, summaryText,
+    currentFollowup, setCurrentFollowup, submitFollowup,
+    followupCount, maxFollowupsReached,
+    summaryError, summaryErrorStatus,
+    composerError,
   } = state
+
+  const thread = state.thread
+  const rounds = Array.isArray(thread?.rounds) ? thread.rounds : []
+  // Der PDF-Knopf hängt an „mindestens eine nicht-leere Antwort" — gelesen aus dem abgeleiteten
+  // `thread.cachedSummary`, der einzigen Anzeigequelle (UI-SPEC § 3).
+  const hasPrintableAnswer = Boolean(thread?.cachedSummary)
 
   const handleDelete = async () => {
     if (!window.confirm('Auswertung wirklich löschen?')) return
     const ok = await deleteInterpretation(activeInterpretationId)
     if (ok) {
+      thread.reset()
       setActiveInterpretationId(null)
-      setCachedSummary('')
+      setAdditionalQuestion('')
       setShowSummary(false)
-      setFollowups([])
       setCurrentFollowup('')
       setDropdownRefreshToken(t => t + 1)
     }
@@ -307,34 +464,25 @@ export default function InterpretationPage({
 
   const defaultHistoryLoad = (interp) => {
     setActiveInterpretationId(interp.id)
-    const allMsgs = [...(interp.messages || [])].sort((a, b) => a.position - b.position)
-    let content = ''
-    let followupNum = 0
-    let pendingQuestion = null
-    for (const msg of allMsgs) {
-      if (msg.role === 'assistant') {
-        if (!content) {
-          content = msg.content
-        } else {
-          const prefix = pendingQuestion
-            ? `\n\n---\n\n**Zusatzfrage ${followupNum}:** ${pendingQuestion}\n\n`
-            : '\n\n---\n\n'
-          content += prefix + msg.content
-          pendingQuestion = null
-        }
-      } else if (msg.role === 'user' && msg.position > 1) {
-        followupNum++
-        pendingQuestion = msg.content
-      }
-    }
-    if (content) { setCachedSummary(content); setShowSummary(true) }
-    const firstUserMsg = (interp.messages || []).find(m => m.role === 'user')
-    if (firstUserMsg?.content) setAdditionalQuestion(firstUserMsg.content)
-    const followupMsgs = (interp.messages || [])
-      .filter(m => m.role === 'user' && m.position > 1)
-      .sort((a, b) => a.position - b.position)
-    setFollowups(followupMsgs.map(m => ({ question: m.content })))
+    // Die Runden entstehen direkt aus `role` + `position`; kein String-Aufbau und keine
+    // Vorbefüllung des optionalen Feldes (D-01/D-02).
+    thread.initFromHistory(interp.messages || [])
+    // Ein Fehler der Erstantwort gehört zum vorherigen Kontext: ohne Reset stünde der alte
+    // Fehlerkasten (und bei `403` ein zweiter Upsell-Link neben dem Bestandshinweis, D-15)
+    // über dem frisch geladenen Thread. Ein erfolgreicher `resp` bleibt unangetastet.
+    setResp((prev) => (prev && prev.ok === false ? null : prev))
+    setShowSummary(true)
     setCurrentFollowup('')
+  }
+
+  // „Erneut senden" (D-05, D-11): die Frage kommt ausschließlich aus der fehlgeschlagenen
+  // Runde, nie aus dem Composer-Entwurf — sonst sendete der Klick die zuletzt getippte Frage
+  // (Pitfall 11). Der Retry ist bewusst ein einfacher Klick, kein Timer, kein Backoff; die
+  // Doppelsendungs-Sperre sitzt als synchroner `useRef`-Latch in `submitFollowup` und deckt
+  // Composer und diesen Knopf gemeinsam ab (D-03).
+  const handleRetryRound = (question) => {
+    if (!activeInterpretationId || !question || loading) return
+    submitFollowup(activeInterpretationId, question, { thread })
   }
 
   // Das Bild ist ein einziges Element: mit `chartType` und Payload sitzt es im Toggle-Button,
@@ -342,7 +490,7 @@ export default function InterpretationPage({
   const chartDataEnabled = Boolean(chartType && chartDataPayload)
   const chartDataGroups = Array.isArray(chartData?.groups) ? chartData.groups : []
   const chartDataEmpty = Boolean(chartData) && chartDataGroups.every(
-    (group) => !(group?.planets?.length || group?.aspects?.length || group?.houses?.length)
+    (group) => !chartDataGroupHasRows(group)
   )
   const chartImageNode = (
     <img
@@ -352,6 +500,19 @@ export default function InterpretationPage({
       style={{ width: '100%', display: 'block', borderRadius: 8, maxHeight: 750, objectFit: imageObjectFit ?? 'contain' }}
     />
   )
+
+  // Kasten sichtbar, sobald eine Runde da ist oder ein Request läuft (UI-SPEC § 3).
+  const showBox = showSummary && (rounds.length > 0 || resp || loading)
+
+  // Genau ein Upsell-Link in `main` (D-15/D-17): der `403`-Link des Composer-Fehlers hat
+  // Vorrang vor dem Link im Hinweis-Slot; ein `403` der Erstantwort (`summaryErrorStatus ===
+  // 403`) schließt den Slot-Link ebenfalls aus. Alle zeigen dieselbe BMC-URL aus
+  // `PoweruserNotice.jsx` (`BMC_LINK`).
+  const composerErrorLink = Boolean(
+    composerError && composerError.status === 403 && summaryErrorStatus !== 403
+  )
+  const showUpsellLink =
+    summaryErrorStatus !== 403 && !(composerError && composerError.status === 403)
 
   return (
     <div>
@@ -391,107 +552,115 @@ export default function InterpretationPage({
               refreshToken={activeInterpretationId || dropdownRefreshToken}
               selectedInterpretationId={activeInterpretationId}
               yearOnly={chartHistoryYearOnly}
+              locked={loading}
               onClear={() => {
+                thread.reset()
                 setActiveInterpretationId(null)
-                setCachedSummary('')
                 setShowSummary(false)
                 setAdditionalQuestion('')
-                setFollowups([])
                 setCurrentFollowup('')
               }}
               onLoad={onHistoryLoad || defaultHistoryLoad}
             />
           )}
-          <label><b>Optionale Zusatzfrage</b></label>
-          <textarea
-            value={additionalQuestion}
-            onChange={(event) => setAdditionalQuestion(event.target.value.slice(0, ADDITIONAL_QUESTION_MAX_LENGTH))}
-            maxLength={ADDITIONAL_QUESTION_MAX_LENGTH}
-            rows={3}
-            placeholder={questionPlaceholder || "Optional: Worauf soll die KI bei der Auswertung besonders eingehen?"}
-            style={{ width: '100%', resize: 'vertical', background: activeInterpretationId ? '#f5f5f5' : undefined }}
-            disabled={!!activeInterpretationId}
-          />
           {!activeInterpretationId && (
-            <div style={{ marginTop: 4, color: '#577', fontSize: 12, textAlign: 'right' }}>{additionalQuestion.length}/{ADDITIONAL_QUESTION_MAX_LENGTH}</div>
+            <>
+              <label><b>Optionale Zusatzfrage</b></label>
+              <textarea
+                value={additionalQuestion}
+                onChange={(event) => setAdditionalQuestion(event.target.value.slice(0, ADDITIONAL_QUESTION_MAX_LENGTH))}
+                maxLength={ADDITIONAL_QUESTION_MAX_LENGTH}
+                rows={3}
+                placeholder={questionPlaceholder || "Optional: Worauf soll die KI bei der Auswertung besonders eingehen?"}
+                style={{ width: '100%', resize: 'vertical' }}
+              />
+              <div style={{ marginTop: 4, color: '#577', fontSize: 12, textAlign: 'right' }}>{additionalQuestion.length}/{ADDITIONAL_QUESTION_MAX_LENGTH}</div>
+            </>
           )}
-          {(showSummary && (cachedSummary || resp || loading)) ? (
-            <div style={{ marginTop: 12, background: '#f7f7f7', padding: 16, width: '94%', maxHeight: 420, borderRadius: 10, border: '1px solid #dde1e7', color: '#203244', overflowY: 'auto', overflowX: 'auto' }}>
-              {summaryError ? (
-                <ErrorMessage message={summaryError} />
+          {(showBox || activeInterpretationId) ? (
+            <InterpretationThread
+              rounds={rounds}
+              wikiLinks={wikiLinks}
+              wikiLinkComponents={wikiLinkComponents}
+              summaryError={summaryError}
+              summaryErrorStatus={summaryErrorStatus}
+              printRootRef={printRef}
+              onRetry={profile?.is_poweruser && !maxFollowupsReached && submitFollowup ? handleRetryRound : null}
+              retryDisabled={loading}
+              showList={showBox}
+              limitReached={Boolean(activeInterpretationId) && maxFollowupsReached}
+              generation={thread?.generation ?? 0}
+              focusNewestRef={focusNewestRef}
+              composer={activeInterpretationId ? (
+                <ComposerForm
+                  value={currentFollowup}
+                  onChange={setCurrentFollowup}
+                  isPoweruser={profile?.is_poweruser}
+                  loading={loading}
+                  limitReached={maxFollowupsReached}
+                  maxLength={ADDITIONAL_QUESTION_MAX_LENGTH}
+                  placeholder="Ihre Frage zur Vertiefung der Auswertung"
+                  followupNumber={followupCount + 1}
+                  onInterpret={onInterpret}
+                  composerError={composerError}
+                  showComposerErrorLink={composerErrorLink}
+                  showUpsellLink={showUpsellLink}
+                  focusNewestRef={focusNewestRef}
+                />
               ) : null}
-              <div ref={summaryRef}>
-                <MarkdownRenderer wikiLinks={wikiLinks} components={wikiLinkComponents}>{summaryText || (loading ? 'Analyse wird erstellt ...' : '')}</MarkdownRenderer>
-              </div>
+            />
+          ) : null}
+          {(hasPrintableAnswer || activeInterpretationId) ? (
+            <div className="interp-thread-actions" data-testid="interp-thread-actions">
+              {hasPrintableAnswer && (
+                <button
+                  type="button"
+                  className="interp-pdf-button"
+                  title="Druckversion erzeugen"
+                  onClick={() => {
+                    const subject = selectedPerson || profile
+                    const birthDate = subject ? `${subject.birth_day ?? '?'}.${subject.birth_month ?? '?'}.${subject.birth_year ?? '?'}` : ''
+                    printInterpretationAsPdf(title, printRef.current, {
+                      personName: selectedPerson?.name || profile?.username || 'Eigenes Profil',
+                      birthDate,
+                      birthCity: subject?.birth_city || '',
+                      birthRegionCode: subject?.birth_region || '',
+                      birthCountryCode: subject?.birth_country || '',
+                      // D-10: Die erste Frage kommt aus Runde 1 des Threads — das Feld
+                      // `additionalQuestion` ist bei aktiver Auswertung ausgeblendet und leer.
+                      additionalQuestion: rounds[0]?.question || '',
+                      imageUrl: chartImage,
+                      // Nur die Referenz: `printInterpretationAsPdf` ruft den Loader erst nach
+                      // `window.open` auf — ein Aufruf hier liefe vor dem Fenster (IN-08).
+                      loadChartData: chartDataEnabled ? loadChartDataForPrint : null,
+                    })
+                  }}
+                >
+                  <img src="/x-pdf-32.png" alt="PDF herunterladen" />
+                </button>
+              )}
+              {activeInterpretationId && (
+                <button
+                  type="button"
+                  className="interp-delete-button"
+                  onClick={onDelete || handleDelete}
+                  disabled={loading}
+                >
+                  Auswertung löschen
+                </button>
+              )}
             </div>
           ) : null}
-          {cachedSummary && (
-            <div style={{ marginTop: 4, textAlign: 'right' }}>
+          {!activeInterpretationId && (
+            <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
               <button
-                onClick={() => {
-                  const subject = selectedPerson || profile
-                  const birthDate = subject ? `${subject.birth_day ?? '?'}.${subject.birth_month ?? '?'}.${subject.birth_year ?? '?'}` : ''
-                  printInterpretationAsPdf(title, summaryRef.current, {
-                    personName: selectedPerson?.name || profile?.username || 'Eigenes Profil',
-                    birthDate,
-                    birthCity: subject?.birth_city || '',
-                    birthRegionCode: subject?.birth_region || '',
-                    birthCountryCode: subject?.birth_country || '',
-                    additionalQuestion,
-                    imageUrl: chartImage,
-                  })
-                }}
-                title="Druckversion erzeugen"
-                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: '2px 4px' }}
+                onClick={onInterpret}
+                disabled={loading || interpretDisabled}
               >
-                <img src="/x-pdf-32.png" alt="PDF herunterladen" style={{ width: 28, height: 28, verticalAlign: 'middle' }} />
+                {loading ? <LoadingSpinner /> : interpretButtonLabel}
               </button>
             </div>
           )}
-          {followups.map((fu, idx) => (
-            <div key={idx} style={{ marginTop: 12 }}>
-              <label><b>Zusatzfrage {idx + 1}</b></label>
-              <textarea
-                value={fu.question}
-                rows={3}
-                style={{ width: '100%', resize: 'vertical', background: '#f5f5f5' }}
-                disabled
-              />
-            </div>
-          ))}
-          {!profile?.is_poweruser && activeInterpretationId && followups.length >= 1 && <PoweruserNoticeLink />}
-          {activeInterpretationId && (
-            <FollowupTextarea
-              value={currentFollowup}
-              onChange={setCurrentFollowup}
-              isPoweruser={profile?.is_poweruser}
-              loading={loading}
-              disabled={!profile?.is_poweruser || loading || followups.length >= 10}
-              maxLength={ADDITIONAL_QUESTION_MAX_LENGTH}
-              placeholder="Ihre Frage zur Vertiefung der Auswertung"
-              followupNumber={followups.length + 1}
-            />
-          )}
-          {profile?.is_poweruser && activeInterpretationId && followups.length >= 10 && (
-            <div style={{ marginTop: 12, color: '#888', fontSize: 13 }}>Maximale Anzahl von 10 Zusatzfragen erreicht.</div>
-          )}
-          <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-            <button
-              onClick={onInterpret}
-              disabled={loading || interpretDisabled || (activeInterpretationId ? (!profile?.is_poweruser || !currentFollowup.trim() || followups.length >= 10) : false)}
-            >
-              {loading ? <LoadingSpinner /> : (activeInterpretationId ? 'Auswertung vertiefen' : interpretButtonLabel)}
-            </button>
-            {activeInterpretationId && (
-              <button
-                onClick={onDelete || handleDelete}
-                disabled={loading}
-                style={{ background: '#fff0f0', border: '1px solid #f5c6c6', color: '#b42318', cursor: 'pointer' }}
-              >
-                Auswertung löschen
-              </button>
-            )}
-          </div>
         </div>
         <div style={{ flex: '1 1 360px', minWidth: 240, maxWidth: 750 }}>
           <div style={{ border: '1px solid #dde1e7', marginTop: (isNarrow ? 0 : (chartMarginTop ?? -70)), borderRadius: 12, padding: 12, minHeight: chartMinHeight ?? 320, background: '#fff', boxShadow: '0 2px 12px rgba(15,23,42,0.12)' }}>

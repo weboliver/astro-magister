@@ -7,6 +7,7 @@ import PersonSelector from '../components/PersonSelector'
 import SynastrieControls from '../components/SynastrieControls'
 
 export default function Synastrie() {
+  // Wie Horoskop und Mondknoten: Umschalter und alle fünf Reset-Stellen in einem Schnitt.
   const state = useInterpretationPage({
     graphicEndpoint: '/synastry/graphic',
     cacheKeyPrefix: 'synastry',
@@ -25,16 +26,17 @@ export default function Synastrie() {
   const {
     profile, authInitialized,
     startStream, loading,
-    resp, setResp, cachedSummary, setCachedSummary,
+    resp, setResp,
     showSummary, setShowSummary, additionalQuestion, setAdditionalQuestion,
     activeInterpretationId, setActiveInterpretationId,
     chartImage, imageError, setImageError, setChartImage,
     displayChartBlob, computeGraphicSize, computeCacheKey,
     chartCacheRef, graphicAbortRef, activeChartCacheKeyRef, imageUrlRef,
     fetchGraphic,
-    followups, setFollowups, currentFollowup, setCurrentFollowup,
+    currentFollowup, setCurrentFollowup,
     submitFollowup, maxFollowupsReached,
-    streamedSummaryRef, hasInitializedSelectionResetRef,
+    thread,
+    hasInitializedSelectionResetRef,
   } = state
 
   const currentPayload = useMemo(() => {
@@ -113,13 +115,12 @@ export default function Synastrie() {
     if (data?.birth_timezone) state.setTimezone(data.birth_timezone)
     if (!isLoadingHistoryRef.current) {
       setActiveInterpretationId(null)
-      setCachedSummary('')
+      thread.reset()
       setShowSummary(false)
       setAdditionalQuestion('')
-      setFollowups([])
       setCurrentFollowup('')
     }
-  }, [profile, selectedPersonA])
+  }, [profile, selectedPersonA, thread.reset])
 
   useEffect(() => {
     if (!hasInitializedSelectionResetRef.current) {
@@ -135,16 +136,15 @@ export default function Synastrie() {
     setImageError('')
     if (!isLoadingHistoryRef.current) {
       setShowSummary(false)
-      setFollowups([])
       setCurrentFollowup('')
       // Ein Wechsel von Person oder Vergleichsmodus beginnt eine neue Auswertung. Ohne diesen
       // Reset blieb activeInterpretationId gesetzt und der nächste Klick lief als Folgefrage
       // (ohne Frage: Abbruch) — sichtbar blieb die alte Antwort.
       setActiveInterpretationId(null)
-      setCachedSummary('')
+      thread.reset()
     }
     try { if (previousUrl) URL.revokeObjectURL(previousUrl) } catch (_) { }
-  }, [selectedPersonA?.id, selectedPersonB?.id, comparisonMode, profile?.id])
+  }, [selectedPersonA?.id, selectedPersonB?.id, comparisonMode, profile?.id, thread.reset])
 
   useEffect(() => {
     if (!selectedPersonA && !authInitialized) return
@@ -167,20 +167,20 @@ export default function Synastrie() {
       activeChartCacheKeyRef.current = key
     } else {
       if (!isLoadingHistoryRef.current) {
-        setCachedSummary('')
+        thread.reset()
       }
       setChartImage(null)
       fetchGraphic(idsPayload)
     }
-  }, [authInitialized, selectedPersonA, selectedPersonB, comparisonMode, computeCacheKey, computeGraphicSize, displayChartBlob, fetchGraphic, chartCacheRef, activeChartCacheKeyRef, isLoadingHistoryRef])
+  }, [authInitialized, selectedPersonA, selectedPersonB, comparisonMode, computeCacheKey, computeGraphicSize, displayChartBlob, fetchGraphic, chartCacheRef, activeChartCacheKeyRef, isLoadingHistoryRef, thread.reset])
 
   useEffect(() => {
     if (!isLoadingHistoryRef.current) {
       setShowSummary(false)
-      setFollowups([])
       setCurrentFollowup('')
+      thread.reset()
     }
-  }, [comparisonMode])
+  }, [comparisonMode, thread.reset])
 
   useEffect(() => {
     if (historyLoadingClearToken > 0) {
@@ -208,13 +208,11 @@ export default function Synastrie() {
       if (!normalizedFollowup || maxFollowupsReached) return
 
       setShowSummary(true)
-      streamedSummaryRef.current = ''
 
-      await submitFollowup(activeInterpretationId, normalizedFollowup, cachedSummary, {
-        onDelta: (fullContent) => { setCachedSummary(fullContent) },
-        onDone: () => {},
-        onError: (err) => { setResp({ ok: false, error: err.message }) },
-      })
+      // Kein Pending-Block für Zusatzfragen (UI-SPEC § 2). D-04: die Runde entsteht vor dem
+      // POST, ein Followup-Fehler erscheint ausschließlich in dieser Runde (seit 61-01) — der
+      // globale Kasten bleibt der Erstantwort vorbehalten.
+      await submitFollowup(activeInterpretationId, normalizedFollowup, { thread })
       return
     }
 
@@ -222,9 +220,11 @@ export default function Synastrie() {
 
     setResp(null)
     setImageError('')
-    setCachedSummary('')
+    thread.reset()
+    // Der Stream gehört zum Kontext dieses Klicks: nach einem Personenwechsel, Logout oder
+    // dem Laden einer anderen Auswertung sind seine Rückrufe wirkungslos.
+    const session = thread.bind()
     setShowSummary(true)
-    streamedSummaryRef.current = ''
 
     const payload = normalizedAdditionalQuestion
       ? { ...idsPayload, additional_question: normalizedAdditionalQuestion }
@@ -238,30 +238,43 @@ export default function Synastrie() {
       try { if (previousUrl) URL.revokeObjectURL(previousUrl) } catch (_) {}
     }
 
+    // D-03: Erstantwort-Runde ab dem Absenden sichtbar.
+    if (normalizedAdditionalQuestion) {
+      session.appendQuestion(normalizedAdditionalQuestion)
+    } else {
+      session.beginAnswer()
+    }
+
     await startStream('/synastry/stream', payload, {
       onMeta: (metaData) => {
-        setResp({ ok: true, status: 200, data: { ...metaData, summary: streamedSummaryRef.current } })
+        if (session.isLive()) setResp({ ok: true, status: 200, data: metaData })
       },
       onSummaryDelta: (content) => {
-        streamedSummaryRef.current += content
-        setCachedSummary(streamedSummaryRef.current)
-        setResp(prev => {
-          const baseData = prev?.data || {}
-          return { ok: true, status: 200, data: { ...baseData, summary: streamedSummaryRef.current } }
-        })
+        session.appendDelta(content)
       },
       onDone: (fullSummary) => {
-        const final = fullSummary || streamedSummaryRef.current
-        streamedSummaryRef.current = final
-        setCachedSummary(final)
-        setResp(prev => {
-          const baseData = prev?.data || {}
-          return { ok: true, status: 200, data: { ...baseData, summary: final } }
-        })
+        session.endAnswer(fullSummary)
       },
-      onSaved: (interpretationId) => { setActiveInterpretationId(interpretationId) },
-      onError: (err) => { setResp({ ok: false, error: err.message }) },
+      onSaved: (interpretationId) => { if (session.isLive()) setActiveInterpretationId(interpretationId) },
+      onError: (err) => {
+        if (!session.isLive()) return
+        // Status mitgeben, damit `formatStreamErrorMessage` die `429`-Zeile bilden kann.
+        setResp({
+          ok: false,
+          status: err.status ?? null,
+          retryAfterSeconds: err.retryAfterSeconds ?? null,
+          error: err.message,
+        })
+        // D-08: jeder Erstfehler verwirft die Live-Runde — auch mit Teiltext. Ohne `done` kommt
+        // kein `saved`, also gibt es keine Session-ID, an der Teiltext oder „Erneut senden“
+        // hängen könnte. Der globale Kasten und der Interpretieren-Knopf sind der Retry; die
+        // optionale Frage bleibt im Feld, Chart und Formular bleiben stehen.
+        session.discard()
+      },
     })
+
+    // Kontext gewechselt: keine Grafik des alten Kontexts mehr nachladen oder anzeigen.
+    if (!session.isLive()) return
 
     const postCached = chartCacheRef.current.get(cacheKey)
     if (postCached) {
@@ -276,9 +289,10 @@ export default function Synastrie() {
     selectedPersonA, selectedPersonB, comparisonMode,
     computeGraphicSize, computeCacheKey, chartImage,
     activeChartCacheKeyRef, additionalQuestion, activeInterpretationId,
-    currentFollowup, maxFollowupsReached, cachedSummary, samePersonWarning,
+    currentFollowup, maxFollowupsReached, samePersonWarning,
     submitFollowup, startStream, chartCacheRef, imageUrlRef,
     displayChartBlob, fetchGraphic, setChartImage, setImageError,
+    thread.reset, thread.bind,
   ])
 
   const handleHistoryLoad = async (interp) => {
@@ -302,37 +316,13 @@ export default function Synastrie() {
     } else {
       selectionB.selectPersonId(null)
     }
-    const allMsgs = [...(interp.messages || [])].sort((a, b) => a.position - b.position)
-    let content = ''
-    let followupNum = 0
-    let pendingQuestion = null
-    for (const msg of allMsgs) {
-      if (msg.role === 'assistant') {
-        if (!content) {
-          content = msg.content
-        } else {
-          const prefix = pendingQuestion
-            ? `\n\n---\n\n**Zusatzfrage ${followupNum}:** ${pendingQuestion}\n\n`
-            : '\n\n---\n\n'
-          content += prefix + msg.content
-          pendingQuestion = null
-        }
-      } else if (msg.role === 'user' && msg.position > 1) {
-        followupNum++
-        pendingQuestion = msg.content
-      }
-    }
-    if (content) {
-      setCachedSummary(content)
-      setTimeout(() => setShowSummary(true), 100)
-    }
+    // Thread-Pfad: die Runden entstehen direkt aus `role` + `position`; kein String-Aufbau,
+    // keine 100-ms-Verzögerung und keine Vorbefüllung des optionalen Feldes (D-01/D-02).
+    thread.initFromHistory(interp.messages)
+    // Veralteten Erstantwort-Fehler verwerfen (sonst alter Fehlerkasten + zweiter Upsell-Link, D-15).
+    setResp((prev) => (prev && prev.ok === false ? null : prev))
+    setShowSummary(true)
     setHistoryLoadingClearToken(t => t + 1)
-    const firstUserMsg = (interp.messages || []).find(m => m.role === 'user')
-    if (firstUserMsg?.content) state.setAdditionalQuestion(firstUserMsg.content)
-    const followupMsgs = (interp.messages || [])
-      .filter(m => m.role === 'user' && m.position > 1)
-      .sort((a, b) => a.position - b.position)
-    setFollowups(followupMsgs.map(m => ({ question: m.content })))
     setCurrentFollowup('')
   }
 

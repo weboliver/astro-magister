@@ -5,14 +5,20 @@ from typing import Dict, List, NamedTuple, Optional
 import asyncio
 import json
 import logging
-from app.routers._sse_utils import missing_chart_data_event
+from app.routers._sse_utils import missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 from app.services.ephemeris import julday, planets, houses
-from astronex.chart import zodnames, planames, Chart, aspnames, planclass, aspclass, orbs
+from app.services.astro_env import (
+    CONFIG_ORBS,
+    ORB_MATRIX,
+    Chart,
+    aspclass,
+    ensure_orbs,
+    planclass,
+)
 from app.services.planet_names import get_planet_name
 from app.static.aspect_names import get_aspect_english_by_index
 from app.static.zodiac_names import get_zodiac_name
-from astronex.config import ORBS as CONFIG_ORBS
 from datetime import datetime
 from pytz import timezone as pytz_timezone
 from app.services.horoscope_graphics import build_chart_from_request, draw_chart_png
@@ -324,14 +330,7 @@ def _build_transits_bundle(req: TransitRequest, request: Request) -> TransitBund
 
     # ensure chart.orbs populated (same as other routers) so orb lookups work
     try:
-        if not orbs:
-            orbs.extend([
-                CONFIG_ORBS['lum'],
-                CONFIG_ORBS['normal'],
-                CONFIG_ORBS['short'],
-                CONFIG_ORBS['far'],
-                CONFIG_ORBS['useless'],
-            ])
+        ensure_orbs()
     except Exception:
         pass
 
@@ -407,8 +406,8 @@ def _build_transits_bundle(req: TransitRequest, request: Request) -> TransitBund
                 f1 = None
                 f2 = None
                 if orb <= 9.0:
-                    if pc1 < len(orbs) and acl < len(orbs[pc1]):
-                        orb1 = orbs[pc1][acl]
+                    if pc1 < len(ORB_MATRIX) and acl < len(ORB_MATRIX[pc1]):
+                        orb1 = ORB_MATRIX[pc1][acl]
                     if ti < len(transit_orbs):
                         orb2 = transit_orbs[ti]
                     if orb2 and orb <= orb2:
@@ -677,7 +676,7 @@ async def transits_stream(req: TransitRequest, request: Request):
                 logger.exception("Failed to save interpretation after transits stream")
         except Exception as exc:
             logger.exception("Error streaming /transits/stream")
-            yield _sse_event("error", {"detail": str(exc)})
+            yield stream_error_event(exc)
 
     return StreamingResponse(
         event_stream(),

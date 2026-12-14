@@ -20,9 +20,9 @@ ipython>=0.8.1
 # (pycairo is supplied by the system package python3-gi-cairo)
 
 # Web API
-fastapi>=0.110.0
-uvicorn[standard]>=0.24.0
-pydantic>=2.5.0
+fastapi>=0.165.0,<1
+uvicorn[standard]>=0.55.0,<1
+pydantic>=2.14.4,<3
 httpx>=0.25.0  # required for FastAPI TestClient
 mistralai>=1.0.0  # Mistral AI chat completions SDK
 timezonefinder>=6.0.0

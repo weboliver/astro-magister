@@ -2,9 +2,8 @@ name: ${ASTRONEX_PROJECT_NAME:-astronex}
 
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:18.7-alpine
     container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-db
-    # D-07: no-new-privileges für alle sechs Services; db bleibt Root (D-06).
     security_opt:
       - no-new-privileges:true
     # Kein `env_file: ../.env` (WR-10): PostgreSQL liest ausschließlich POSTGRES_*; die
@@ -17,7 +16,11 @@ services:
     ports:
       - "5433:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # PG18-01 (Phase 57): das Image setzt PGDATA fest auf /var/lib/postgresql/18/docker
+      # (gemessen am laufenden Container); die Cluster-Variable bleibt deshalb ungesetzt —
+      # der Mount muss der ELTERNpfad dieses Verzeichnisses sein. Der alte Unterpfad
+      # /var/lib/postgresql/data legt das Cluster anonym an (Exit 1).
+      - postgres_data:/var/lib/postgresql
     networks:
       internal:
         ipv4_address: ${NETWORK_IP_PREFIX:-172.28.0}.10
@@ -27,20 +30,22 @@ services:
       timeout: 5s
       retries: 20
 
-  redis:
-    image: redis:7-alpine
-    container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-redis
-    # D-07: no-new-privileges für alle sechs Services; redis bleibt Root (D-06).
+  valkey:
+    image: valkey/valkey:9.2.1-alpine
+    container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-valkey
+    # D-07/D-14: no-new-privileges für alle sechs Services. Gemessen 2026-12-02 läuft
+    # `valkey` als uid 999 (der Image-Entrypoint chown't /data und droppt via `setpriv`),
+    # `db` als uid 70 (postgres-alpine); als Root laufen nur `frontend` und `wiki-builder`.
     security_opt:
       - no-new-privileges:true
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["valkey-server", "--appendonly", "yes"]
     volumes:
-      - redis_data:/data
+      - valkey_data:/data
     networks:
       internal:
         ipv4_address: ${NETWORK_IP_PREFIX:-172.28.0}.11
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "valkey-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -86,14 +91,14 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      redis:
+      valkey:
         condition: service_healthy
     env_file:
       - ../.env
     environment:
       DB_HOST: db
       DATABASE_URL: postgresql+psycopg2://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}
-      REDIS_URL: redis://redis:6379/0
+      VALKEY_URL: redis://valkey:6379/0
       DB_WAIT_TIMEOUT_SECONDS: "180"
       # Muss zur nginx-Container-IP passen und folgt daher NETWORK_IP_PREFIX.
       TRUSTED_PROXIES: "${TRUSTED_PROXIES:-${NETWORK_IP_PREFIX:-172.28.0}.15}"
@@ -260,8 +265,8 @@ networks:
 volumes:
   postgres_data:
     name: ${ASTRONEX_VOLUME_PREFIX:-docker}_postgres_data
-  redis_data:
-    name: ${ASTRONEX_VOLUME_PREFIX:-docker}_redis_data
+  valkey_data:
+    name: ${ASTRONEX_VOLUME_PREFIX:-docker}_valkey_data
   letsencrypt_data:
     name: ${ASTRONEX_VOLUME_PREFIX:-docker}_letsencrypt_data
   certbot_webroot:

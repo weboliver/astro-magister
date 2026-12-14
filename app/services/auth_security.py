@@ -185,7 +185,7 @@ def _get_store():
     Ein gesetzter ``_store`` gewinnt (Reihenfolge ist bindend, Pitfall 4): fünf bestehende
     Tests patchen ihn (``tests/test_api.py:500,524,547,572``, ``tests/test_client_ip.py:27``),
     und der Fake-Store der Resilienz-Tests braucht denselben Vorrang. Danach entscheidet die
-    einzige Modusquelle ``auth_store.REDIS_URL``: leer = lokaler Modus (D-04), gesetzt =
+    einzige Modusquelle ``auth_store.STORE_URL``: leer = lokaler Modus (D-04), gesetzt =
     ``_RedisStore``. Ein Konstruktionsfehler (``ping``) wird hier **nicht** verschluckt — der
     Guard in ``auth_store`` fängt ihn und öffnet den Breaker (D-15/D-21).
 
@@ -195,9 +195,9 @@ def _get_store():
     global _store
     if _store is not None:
         return _store
-    if not auth_store.REDIS_URL:
+    if not auth_store.STORE_URL:
         return _local_store
-    _store = _RedisStore(auth_store.REDIS_URL)
+    _store = _RedisStore(auth_store.STORE_URL)
     return _store
 
 
@@ -453,8 +453,8 @@ def get_login_lock(username: str) -> int:
         Seconds remaining in lockout, or 0 if not locked.
 
     Raises:
-        AuthStoreUnavailable: wenn Redis konfiguriert und nicht erreichbar ist (D-01).
-            Der Login-Pfad betritt Redis als erstes hier; ohne den Guard wäre ein Ausfall
+        AuthStoreUnavailable: wenn Valkey konfiguriert und nicht erreichbar ist (D-01).
+            Der Login-Pfad betritt Valkey als erstes hier; ohne den Guard wäre ein Ausfall
             an dieser Stelle ein 500 statt eines 503.
     """
     normalized = normalize_username(username)

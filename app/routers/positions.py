@@ -4,11 +4,10 @@ import asyncio
 import logging
 import json
 from app.services.ephemeris import julday, calc_ut, houses
-from astronex.chart import Chart
+from app.services.astro_env import Chart, NeXDate
 from app.static.zodiac_names import get_zodiac_name
 from app import config as app_config
 from app.schemas.datetime_models import DateTimeRequest, PlanetPosition, CalcResponse
-from astronex.nexdate import NeXDate
 from pytz import timezone as pytz_timezone
 from app.services.planet_names import get_planet_name
 from app.schemas.datetime_models import PositionResponse
@@ -18,7 +17,7 @@ from app.db.session import get_session
 from app.db.models.locations import CountryName, WorldAdminRegion, Location
 from app.routers.auth import _get_user_from_request, require_authenticated_user
 router = APIRouter(tags=["positions"], dependencies=[Depends(require_authenticated_user)])
-from app.routers._sse_utils import missing_chart_data_event
+from app.routers._sse_utils import missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 
 # Perplexity AI streaming/caching
@@ -466,7 +465,7 @@ async def get_planets_stream(payload: DateTimeRequest, request: Request):
                 logger.exception("Failed to save interpretation after planets stream")
         except Exception as exc:
             logger.exception("Error streaming /planets/stream")
-            yield _sse_event("error", {"detail": str(exc)})
+            yield stream_error_event(exc)
 
     return StreamingResponse(
         event_stream(),

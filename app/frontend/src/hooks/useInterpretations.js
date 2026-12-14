@@ -1,5 +1,13 @@
 import { useState, useCallback } from 'react'
 import { get, del, postStream } from '../services/api'
+import { parseSseBlock } from '../utils/sseParser'
+import {
+  ERROR_KIND,
+  STREAM_TEXT,
+  isUsableDetail,
+  readRetryAfterSeconds,
+  streamError,
+} from '../utils/streamErrors'
 
 export function useInterpretations() {
   const [interpretations, setInterpretations] = useState([])
@@ -70,6 +78,12 @@ export async function deleteInterpretation(id) {
  * Streams a followup message to an existing interpretation session.
  * Calls POST /interpretations/{id}/messages (SSE stream).
  *
+ * Jeder Ausgang wird klassifiziert (CHAT-06): ein Wurf vor der Antwort ist `network`, ein
+ * Nicht-2xx ist `http` (mit Status und `Retry-After`), ein SSE-`error`-Event ist `stream`
+ * und ein Ende ohne `done` ist `aborted`. Die Meldung ist das brauchbare Backend-Detail,
+ * sonst die deutsche Standardmeldung der Klasse — ein generischer Client-Text wird nie
+ * als Detail weitergereicht (G1).
+ *
  * @param {number} interpretationId
  * @param {string} question
  * @param {{ onDelta: (chunk: string) => void, onDone: (summary: string) => void, onError: (err: Error) => void }} callbacks
@@ -79,58 +93,77 @@ export async function streamFollowup(interpretationId, question, { onDelta, onDo
   try {
     resp = await postStream(`/interpretations/${interpretationId}/messages`, { content: question })
   } catch (err) {
-    if (onError) onError(err)
+    if (onError) onError(streamError(ERROR_KIND.NETWORK, err?.message))
     return
   }
 
   if (!resp.ok) {
-    let detail = `Request failed (${resp.status})`
-    try {
-      const body = await resp.json()
-      detail = body.detail || detail
-    } catch (_) {}
-    if (onError) onError(new Error(detail))
+    const retryAfterSeconds = readRetryAfterSeconds(resp.headers)
+    const body = await resp.json().catch(() => null)
+    // Nur ein brauchbares Detail durchreichen: sonst greift die Standardmeldung der Klasse.
+    const detail = isUsableDetail(body?.detail) ? body.detail : ''
+    if (onError) {
+      onError(streamError(ERROR_KIND.HTTP, detail, {
+        status: resp.status,
+        retryAfterSeconds,
+        fallback: resp.status === 403
+          ? STREAM_TEXT.standard403Followup
+          : resp.status === 429
+            ? STREAM_TEXT.standard429
+            : undefined,
+      }))
+    }
     return
   }
 
   if (!resp.body) {
-    if (onError) onError(new Error('Streaming wird von diesem Browser nicht unterstützt'))
+    if (onError) onError(streamError(ERROR_KIND.NETWORK, 'Streaming wird von diesem Browser nicht unterstützt'))
     return
   }
 
   const reader = resp.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let sawDone = false
 
-  while (true) {
-    const { value, done } = await reader.read()
-    buffer += decoder.decode(value || new Uint8Array(), { stream: !done })
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done })
 
-    const blocks = buffer.split(/\r?\n\r?\n/)
-    buffer = blocks.pop() || ''
+      const blocks = buffer.split(/\r?\n\r?\n/)
+      buffer = blocks.pop() || ''
 
-    for (const block of blocks) {
-      let event = 'message'
-      const dataLines = []
-      for (const rawLine of block.split(/\r?\n/)) {
-        if (!rawLine) continue
-        if (rawLine.startsWith('event:')) { event = rawLine.slice(6).trim(); continue }
-        if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trimStart())
+      for (const block of blocks) {
+        // 62.1-A4-03: the one shared block parser instead of a second inline copy. A block whose
+        // `data:` line is not JSON is discarded here, exactly like on the initial-answer path —
+        // it is never handed on as raw event data.
+        const parsed = parseSseBlock(block)
+        if (!parsed) continue
+        const { event, data } = parsed
+
+        if (event === 'summary_delta') {
+          if (onDelta) onDelta(data?.content || '')
+        } else if (event === 'done') {
+          sawDone = true
+          if (onDone) onDone(data?.summary || '')
+        } else if (event === 'error') {
+          if (onError) onError(streamError(ERROR_KIND.STREAM, data?.detail))
+          return
+        }
       }
-      if (!dataLines.length) continue
 
-      let data = null
-      try { data = JSON.parse(dataLines.join('\n')) } catch (_) { data = dataLines.join('\n') }
-
-      if (event === 'summary_delta') {
-        if (onDelta) onDelta(data?.content || '')
-      } else if (event === 'done') {
-        if (onDone) onDone(data?.summary || '')
-      } else if (event === 'error') {
-        if (onError) onError(new Error(data?.detail || 'Streaming fehlgeschlagen'))
-      }
+      if (done) break
     }
-
-    if (done) break
+  } catch (err) {
+    // Response war da, das Lesen brach ab. Kam `done` bereits an, ist die Antwort vollständig:
+    // ein Verbindungsabbau nach `done` (der Server speichert die Zeile zwischen `done` und
+    // `saved`) darf eine fertige Antwort nicht als Abbruch markieren (CR-01).
+    if (sawDone) return
+    if (onError) onError(streamError(ERROR_KIND.ABORTED, err?.message))
+    return
   }
+
+  // D-10: ein 200er ohne `done` darf nicht still als Erfolg gelten.
+  if (!sawDone && onError) onError(streamError(ERROR_KIND.ABORTED, null))
 }

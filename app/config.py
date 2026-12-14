@@ -1,5 +1,6 @@
 from typing import Optional
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 import os
 import logging
 
@@ -67,6 +68,36 @@ def get_env_setting(key: str) -> Optional[str]:
     return os.getenv(key, "")
 
 
+_STORE_URL_SCHEME_ALIASES = {"valkey": "redis", "valkeys": "rediss"}
+
+
+def get_store_url() -> str:
+    """Return the resolved store URL — the ONE place that reads ``VALKEY_URL``.
+
+    ``VALKEY_URL`` is the only source (D-09: the pre-Valkey variable name is deliberately
+    not read as a fallback). The value is whitespace-trimmed; an empty result is the
+    documented local mode (``""``), not an error and not a 503. redis-py accepts only
+    ``redis://``, ``rediss://`` and
+    ``unix://`` and raises ``ValueError`` for anything else *before* any I/O (measured in
+    the api container, redis 8.1.0), so ``valkey://``/``valkeys://`` are rewritten to
+    ``redis://``/``rediss://`` (D-08). ``auth_store.call()`` does not catch that error —
+    it would escape as an unhandled 500 on every authenticated path (T-58-01).
+
+    IN-02: the scheme comparison is case-insensitive. ``VALKEY://`` (or any mixed
+    spelling) from an operator ``.env`` is the same alias — a case-sensitive lookup let it
+    through unchanged and redis-py raised ``ValueError`` on every auth path. Only the
+    scheme is lowercased; ``rest`` stays byte-identical so host and path keep their case.
+    """
+    raw = (get_env_setting("VALKEY_URL") or "").strip()
+    if not raw:
+        return ""
+    scheme, sep, rest = raw.partition("://")
+    aliased = _STORE_URL_SCHEME_ALIASES.get(scheme.lower()) if sep else None
+    if aliased is not None:
+        return f"{aliased}://{rest}"
+    return raw
+
+
 def get_env_path() -> Path:
     """Expose the resolved .env file Path used throughout this module."""
     return env_path
@@ -119,6 +150,26 @@ def secret_key_problem(key: Optional[str]) -> Optional[str]:
     )
 
 
+def _url_password(database_url: Optional[str]) -> Optional[str]:
+    """Return the password component of ``database_url``, or None when it has none.
+
+    IN-01: the placeholder check has to look at the credential that is actually used, not
+    at the whole URL string. Parsing separates scheme, userinfo, host and path, so a host
+    or database whose name merely *contains* the placeholder no longer aborts the start.
+    An unparsable URL yields None here; the caller keeps its own rules for that case.
+    """
+    raw = (database_url or "").strip()
+    if not raw:
+        return None
+    try:
+        password = urlparse(raw).password
+    except ValueError:
+        return None
+    if not password:
+        return None
+    return unquote(password)
+
+
 def db_password_problem(
     db_password: Optional[str],
     database_url: Optional[str],
@@ -128,13 +179,18 @@ def db_password_problem(
     R-05: ``DB_PASSWORD=CHANGE_ME`` is the placeholder from ``.env.example`` and must
     never start the process - the database port is published. A set ``DATABASE_URL``
     without a placeholder wins (``scripts/test-db.sh`` and the container migration set
-    one without ``DB_PASSWORD``); a placeholder *inside* the URL is the effective
+    one without ``DB_PASSWORD``); a placeholder inside the *URL password* is the effective
     credential and is rejected just the same. The message names the variable and the
     way out, never a value.
+
+    IN-01: both comparisons are exact matches on the normalized credential. The previous
+    substring test over the whole URL mistook a host or database named e.g.
+    ``exchange_metrics`` for a placeholder and made the API unstoppable in every mode.
     """
-    placeholder = (db_password or "").strip().lower() == PLACEHOLDER_SECRET_KEY.lower()
-    url_placeholder = "CHANGE_ME" in (database_url or "").upper()
-    if not (placeholder or url_placeholder):
+    placeholder = PLACEHOLDER_SECRET_KEY.lower()
+    password_placeholder = (db_password or "").strip().lower() == placeholder
+    url_placeholder = (_url_password(database_url) or "").strip().lower() == placeholder
+    if not (password_placeholder or url_placeholder):
         return None
     if (database_url or "").strip() and not url_placeholder:
         return None

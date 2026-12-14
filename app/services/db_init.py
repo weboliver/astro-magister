@@ -1,5 +1,6 @@
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -32,10 +33,17 @@ DEFAULT_BOOTSTRAP_REPORT = "/tmp/astronex-bootstrap-report"
 # turn the old ADMIN_PASSWORD into a valid admin password again.
 BOOTSTRAP_DONE_SETTING = "bootstrap_admin_done"
 
-# Stable code for /health instead of a raw exception text (WR-05). /health is public
+# Stable codes for /health instead of a raw exception text (WR-05). /health is public
 # through nginx; driver errors carry hostnames, user names and statement fragments.
 # The concrete cause goes to the log only.
+#
+# Two different failure classes (IN-03): ``BOOTSTRAP_FAILED`` belongs to the admin
+# bootstrap inside ``_bootstrap_admin`` and nowhere else. Every other reason a start can
+# fail — ``alembic upgrade``, role seeding, the database connection itself — is
+# ``DB_INIT_FAILED``. Before that split an operator saw ``bootstrap_admin_failed`` after a
+# failed ``alembic upgrade`` and looked for the problem in ``ADMIN_PASSWORD``.
 BOOTSTRAP_FAILED = "bootstrap_admin_failed"
+DB_INIT_FAILED = "db_init_failed"
 
 
 def fresh_marker_path() -> str:
@@ -239,26 +247,62 @@ def _existing_admin_is_superuser() -> Optional[bool]:
         session.close()
 
 
-def _write_bootstrap_report(messages: list[str]) -> None:
+def _write_bootstrap_report(messages: list[str], *, may_remove: bool) -> None:
     """Write (or remove) the cross-worker report file read by ``/health``.
 
     ``app.state`` is per worker, so the report additionally lives on the shared tmpfs
-    (PR-03). A successful bootstrap removes a stale file from a previous failed start;
-    otherwise ``/health`` would stay ``degraded`` without a reason. Never a password,
-    never a hash (T-54.2-08).
+    (PR-03). Four uvicorn workers run this at the same time, so the write is atomic:
+    every writer gets its *own* temporary file from ``tempfile.mkstemp`` in the target
+    directory and publishes it with ``os.replace``. A shared, deterministic temp name
+    would let two workers truncate and write the same inode — one of them would then
+    publish a half-written report or fail its rename with ``FileNotFoundError``. With a
+    private temp file the last complete write wins.
+
+    **Writing and deleting are separate rights (WR-03).** Writing happens whenever there
+    is something to report. Deleting happens only for a worker that reached a definitive
+    result — ``fresh`` (it created or found the admin) or "nothing to report and the
+    installation already has an admin" (``may_remove``). The unconditional delete made
+    every non-fresh worker remove the report a fresh worker had just published, so
+    ``/health`` flipped between ``ok`` and ``degraded`` depending on which of the four
+    workers answered.
+
+    **WR-04 stays satisfied:** a fresh worker (and an installation whose admin exists)
+    still removes a report left over from an earlier failed start whose cause the
+    operator fixed in the meantime — otherwise ``/health`` would stay ``degraded`` with a
+    stale reason for good.
+
+    Never a password, never a hash (T-54.2-08).
     """
     path = bootstrap_report_path()
-    try:
-        if messages:
-            with open(path, "w", encoding="utf-8") as handle:
+    if messages:
+        directory = os.path.dirname(path) or "."
+        tmp_name = ""
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=directory, prefix="bootstrap-report.", suffix=".tmp"
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write("\n".join(messages) + "\n")
-        else:
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
-    except OSError as exc:
-        logger.warning("[bootstrap-admin] Report konnte nicht geschrieben werden: %s", exc)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except OSError as exc:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except FileNotFoundError:
+                    pass
+            logger.warning(
+                "[bootstrap-admin] Report konnte nicht geschrieben werden: %s", exc
+            )
+        return
+
+    if not may_remove:
+        return
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 def _report_collision(report: list[str]) -> None:
@@ -390,10 +434,15 @@ async def init_users_db() -> list[str]:
             )
             report.append(BOOTSTRAP_FAILED)
 
-    # Always write — with an empty list this removes a report left over from an earlier
-    # failed start whose cause the operator fixed in the meantime (WR-04). Writing it
-    # only on ``fresh`` left /health ``degraded`` with a stale reason for good.
-    _write_bootstrap_report(report)
+    # Writing is unconditional when there is something to report, deleting is not
+    # (WR-03): four workers run this at the same time, and a non-fresh worker with
+    # nothing to say must leave the shared file alone — otherwise it removes the report a
+    # fresh worker just published and /health flips between ok and degraded. A *stale*
+    # report from an earlier failed start is still removed by a worker that reached a
+    # definitive result (WR-04): either it is fresh, or the installation already has an
+    # admin and this worker has nothing to report.
+    may_remove = fresh or (not report and _existing_admin_is_superuser() is True)
+    _write_bootstrap_report(report, may_remove=may_remove)
 
     # Record a finished bootstrap in the database (WR-02). Also runs without ``fresh`` so
     # an existing installation is protected on its first start with this version.

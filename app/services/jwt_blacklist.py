@@ -3,8 +3,8 @@ JWT Token Blacklist for key rotation and logout invalidation.
 
 Provides mechanism to invalidate JWT tokens before their expiration.
 
-Drei Modi (Phase 49, D-04): ein leerer ``REDIS_URL`` ist der lokale Modus (in-memory, kein
-503); gesetzt und erreichbar ist Redis; gesetzt und nicht erreichbar ist ein Ausfall und
+Drei Modi (Phase 49, D-04): ein leerer ``STORE_URL`` ist der lokale Modus (in-memory, kein
+503); gesetzt und erreichbar ist Valkey; gesetzt und nicht erreichbar ist ein Ausfall und
 wirft ``AuthStoreUnavailable`` → 503 (fail-closed, D-01). Einen stillen In-Process-Fallback
 im konfigurierten Modus gibt es nicht mehr.
 """
@@ -79,7 +79,7 @@ _store: _LocalBlacklist | _RedisBlacklist | None = None
 
 
 def _get_store() -> _LocalBlacklist | _RedisBlacklist:
-    """Return the blacklist store; the mode decision comes from ``auth_store.REDIS_URL``.
+    """Return the blacklist store; the mode decision comes from ``auth_store.STORE_URL``.
 
     The ``_store`` priority is binding: the existing tests and the resilience tests install
     their fake here. A constructor failure (``ping``) is not swallowed — the guard in
@@ -88,11 +88,11 @@ def _get_store() -> _LocalBlacklist | _RedisBlacklist:
     global _store
     if _store is not None:
         return _store
-    if not auth_store.REDIS_URL:
+    if not auth_store.STORE_URL:
         _store = _local_blacklist
         return _store
-    _store = _RedisBlacklist(auth_store.REDIS_URL)
-    logger.info("JWT blacklist using Redis backend")
+    _store = _RedisBlacklist(auth_store.STORE_URL)
+    logger.info("JWT blacklist using Valkey backend")
     return _store
 
 
@@ -100,7 +100,7 @@ def blacklist_token(token_jti: str, expires_in_seconds: int = 3600) -> None:
     """Add a token JTI to the blacklist with the given TTL.
 
     Raises:
-        AuthStoreUnavailable: Redis konfiguriert und nicht erreichbar -> 503 (D-01).
+        AuthStoreUnavailable: Valkey konfiguriert und nicht erreichbar -> 503 (D-01).
             Auch ein Ausfall beim Schreiben ist derselbe Ausfall.
     """
     auth_store.call(_get_store, 'add', token_jti, expires_in_seconds)
@@ -110,7 +110,7 @@ def is_token_blacklisted(token_jti: str) -> bool:
     """Return True if the token JTI is on the blacklist.
 
     Raises:
-        AuthStoreUnavailable: Redis konfiguriert und nicht erreichbar -> 503 (D-01).
+        AuthStoreUnavailable: Valkey konfiguriert und nicht erreichbar -> 503 (D-01).
             Der Lesepfad ist die Entwertungsprüfung; er darf nichts durchlassen.
     """
     return bool(auth_store.call(_get_store, 'is_blacklisted', token_jti))

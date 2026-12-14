@@ -12,7 +12,7 @@ from pathlib import Path
 import app.config as app_config
 from app.schemas.age_points import *
 from app.services.ephemeris import julday, houses, calc
-from astronex.chart import Chart
+from app.services.astro_env import Chart
 from pytz import timezone as pytz_timezone
 from app.routers.transits import TransitRequest, DateObject, Location, transits
 from app.services import prompts
@@ -20,6 +20,7 @@ from app.services.providers import get_chat_provider
 from app.services.perplexity import append_additional_question
 from app.services import auth as auth_service
 from app.routers.auth import _get_user_from_request, require_authenticated_user
+from app.routers._sse_utils import stream_error_event
 from app.services.auth_security import build_ai_rate_limit_error_detail, check_ai_rate_limit, get_client_ip, log_auth_event
 from app.db.session import get_session
 from app.services import interpretation_store as _istore
@@ -721,7 +722,7 @@ async def get_age_points_stream(req: AgePointsRequest, http_request: Request):
                     logger.exception("Failed to save interpretation after age-points stream")
         except Exception as exc:
             logger.exception("Error streaming /age-points/stream")
-            yield _sse_event("error", {"detail": str(exc)})
+            yield stream_error_event(exc)
 
     return StreamingResponse(
         event_stream(),

@@ -63,6 +63,12 @@ export default function Login(){
   const autoContinueRef = useRef(false)
   const handleShowPress = () => setShowPassword(true)
   const handleShowRelease = () => setShowPassword(false)
+  // A5-02: Tastatur und Voice-Control lösen nur `click` aus (`detail === 0`); ein Zeiger-Klick
+  // hat `detail >= 1` und gehört zum Halten (mousedown/mouseup), das unverändert bleibt.
+  const handleShowToggle = (e) => {
+    if (e.detail !== 0) return
+    setShowPassword((visible) => !visible)
+  }
 
   function setBusyState(value){
     busyRef.current = value
@@ -211,6 +217,7 @@ export default function Login(){
             <input id="login-password" type={showPassword ? 'text' : 'password'} value={password} onChange={e=>{ setPassword(e.target.value); disarmAutoContinue() }} />
             <button
               type="button"
+              onClick={handleShowToggle}
               onMouseDown={handleShowPress}
               onMouseUp={handleShowRelease}
               onMouseLeave={handleShowRelease}
@@ -218,6 +225,7 @@ export default function Login(){
               onTouchEnd={handleShowRelease}
               style={{marginLeft:8, padding: '5px 5px', cursor: 'pointer'}}
               aria-label={showPassword ? 'Passwort verbergen' : 'Passwort anzeigen'}
+              aria-pressed={showPassword}
             >
               {showPassword ? '🙈' : '👁️'}
             </button>

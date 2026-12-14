@@ -22,12 +22,10 @@ from app import config as app_config
 from pytz import timezone as pytz_timezone
 from app.services.planet_positions import calculate_api_planet_entries
 from app.services.ephemeris import calc_ut as _calc_ut
-from astronex.chart import Chart
+from app.services.astro_env import Chart, ensure_orbs
 from app.services.horoscope_graphics import build_chart_from_request, draw_chart_png
-import astronex.chart as chart_module
-from astronex.config import ORBS as CONFIG_ORBS
 
-from app.routers._sse_utils import missing_chart_data_event
+from app.routers._sse_utils import missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["nodes"], dependencies=[Depends(require_authenticated_user)])
@@ -206,10 +204,7 @@ def _calculate_nodes_response(payload: DateTimeRequest) -> dict:
     chart.planets = mirrored_planets[:10]
     chart.planets.append(rahu_lon)
     chart.planets.append(ketu_lon)
-    if not getattr(chart_module, 'orbs', None):
-        chart_module.orbs.extend([
-            CONFIG_ORBS['lum'], CONFIG_ORBS['normal'], CONFIG_ORBS['short'], CONFIG_ORBS['far'], CONFIG_ORBS['useless']
-        ])
+    ensure_orbs()
     try:
         raw_aspects = chart.aspects()
     except Exception:
@@ -418,7 +413,7 @@ async def get_nodes_stream(payload: DateTimeRequest, request: Request):
                 logger.exception("Failed to save interpretation after nodes stream")
         except Exception as exc:
             logger.exception("Error streaming /nodes/stream")
-            yield _sse_event("error", {"detail": str(exc)})
+            yield stream_error_event(exc)
 
     return StreamingResponse(
         event_stream(),

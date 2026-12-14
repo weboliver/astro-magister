@@ -444,6 +444,125 @@ button{padding:8px 12px}
 	.chart-data-panel{position:static;right:auto;bottom:auto;width:auto;max-height:none;overflow:visible;margin-top:8px}
 }
 
+/* ── Phase 60: Thread-Lesemodell (CHAT-02) ──
+   Aussehen ausschließlich über Klassen (D-05): das PDF klont `innerHTML` der Druckwurzel,
+   Inline-Styles würden ungefiltert in den Ausdruck wandern. Die Werte des Scroll-Kastens sind
+   1:1 aus dem bisherigen Inline-Style übernommen (D-06), damit der Kasten optisch identisch
+   bleibt. Die Druckregeln stehen am Ende desselben Blocks (D-09). */
+.interp-thread-scroll{margin:0;background:#f7f7f7;padding:16px;width:auto;max-height:420px;color:#203244;overflow-y:auto;overflow-x:auto;scroll-behavior:auto;overflow-anchor:none}
+.interp-thread{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:16px}
+.interp-round{min-width:0;padding:16px;background:#fff;border:1px solid #dde1e7;border-radius:8px}
+.interp-round-title{margin:0 0 8px;font-size:14px;font-weight:600;line-height:1.2;color:var(--admin-ink)}
+.interp-round-question{margin:0 0 16px;padding:8px 16px;border-left:4px solid var(--admin-accent);font-size:16px;font-weight:400;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.interp-round-answer{min-width:0;overflow-wrap:anywhere}
+.interp-round-answer hr{border:none;border-top:1px solid #dde1e7;margin:16px 0}
+.interp-round-missing,.interp-round-pending{margin:0;font-size:14px;font-weight:400;font-style:italic;line-height:1.5;color:#557777}
+/* Durchlaufendes Dokument für den direkten Browserdruck (D-09): Flächen und Rahmen fallen weg,
+   zwischen zwei Runden steht eine 2px-Linie — stärker als das 1px-`hr` INNERHALB einer Antwort,
+   damit ein `---` aus dem Text nie wie eine Rundengrenze aussieht. */
+@media print{
+  .interp-thread-scroll{max-height:none;overflow:visible;border:none;background:none;padding:0;width:auto}
+  .interp-round{border:none;background:none;padding:0}
+  .interp-round + .interp-round{border-top:2px solid #c8c0b0;margin-top:24px;padding-top:16px}
+  .interp-round-question{border-left:none;padding-left:0;font-style:italic}
+  .interp-round-pending,.interp-thread-noprint{display:none}
+}
+
+/* ── Phase 61: Zustände pro Antwort ──
+   Fehlerblock und Knopf tragen interp-thread-noprint (Popup und @media print blenden ihn
+   aus) — kein Backend-Detail im Ausdruck. Keine Inline-Styles (D-05/60). */
+.interp-round-error{margin:8px 0 0;padding:8px 16px;border-left:4px solid var(--admin-warn);border-radius:0 8px 8px 0;background:var(--admin-warn-soft);color:#203244}
+.interp-round-error-title{margin:0;font-size:14px;font-weight:600;line-height:1.2;color:var(--admin-warn)}
+.interp-round-error-detail{margin:4px 0 0;font-size:14px;font-weight:400;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.interp-round-retry{display:inline-block;margin:8px 0 0;padding:8px 16px;min-height:36px;font:inherit;font-size:14px;font-weight:600;line-height:1.2;color:var(--admin-ink);background:#fff;border:1px solid var(--admin-accent);border-radius:8px;cursor:pointer}
+.interp-round-retry:hover{background:var(--admin-accent-soft)}
+.interp-round-retry:focus-visible{outline:2px solid var(--admin-accent);outline-offset:2px}
+.interp-round-retry:disabled{opacity:.6;cursor:not-allowed;background:#fff}
+.interp-round-print-only{display:none;margin:0}
+.interp-composer-feedback{margin:8px 0 0}
+/* Die Print-Notiz einer Fehler-/Abbruchrunde steht im Ausdruck anstelle des (ausgeblendeten)
+   Fehlerblocks. Diese Druckregel steht bewusst NACH der Bildschirmregel
+   `.interp-round-print-only{display:none}` im selben Abschnitt: bei gleicher Spezifität gewinnt
+   damit im Druck `display:block`. Stünde sie im Phase-60-`@media print` weiter oben, bliebe die
+   Notiz im Browserdruck unsichtbar, ohne dass der Popup-Spec es merkt (G2). */
+@media print{
+  .interp-round-print-only{display:block}
+}
+
+/* ── Phase 62: Thread-Karte, Composer und Aktionszeile ──
+   Die Karte ist Druckwurzel (Scrollfläche) + Composer-Fuß. Composer und Aktionszeile liegen
+   außerhalb der Druckwurzel; Rand, Radius und Außenabstand des alten Scroll-Kastens wandern
+   an die Karte. Keine Inline-Styles (D-02/D-05, 60/61). */
+.interp-thread-card{margin:12px 0 0;width:100%;box-sizing:border-box;border:1px solid #dde1e7;border-radius:10px;background:#fff;overflow:hidden}
+/* Tastatur-Region (CHAT-12): die Fläche ist per Tab erreichbar und scrollt unabhängig; der
+   Ring liegt innen, damit die Karte ihren Rand behält. */
+.interp-thread-scroll:focus-visible{outline:2px solid var(--admin-accent);outline-offset:-2px}
+/* Die neueste Runde ist programmatisches Fokusziel (D-14): Ring nur bei Tastaturbedienung,
+   ein Mausklick auf „Neue Antwort ↓" zeigt keinen. */
+.interp-round:focus-visible{outline:2px solid var(--admin-accent);outline-offset:2px}
+.interp-round:focus:not(:focus-visible){outline:none}
+/* Terminale 10er-Zeile unter der Rundenliste: eine Ebene unter der Scrollfläche, damit
+   `.interp-thread-scroll > .interp-thread-noprint` weiter 0 bleibt (Bestandsanker). */
+.interp-thread-end{margin:16px 0 0}
+.interp-thread-limit{margin:0;font-size:14px;font-weight:400;line-height:1.5;color:#4b5d71}
+/* Sprung-Hinweis „Neue Antwort ↓" (D-10): Das Dock ist das letzte Kind der Scrollfläche —
+   nur so wirkt `position:sticky` über die ganze Scrollhöhe. Der Knopf ist der einzige
+   schwebende Teil und bleibt im Druck unsichtbar (Dock `display:none`, Knopf noprint). */
+.interp-new-answer-dock{position:sticky;bottom:8px;z-index:1;display:flex;justify-content:center;margin:8px 0 0;pointer-events:none}
+.interp-new-answer{pointer-events:auto;min-height:44px;padding:8px 16px;font:inherit;font-size:14px;font-weight:600;line-height:1.2;color:var(--admin-ink);background:rgba(255,255,255,.92);border:1px solid var(--admin-accent);border-radius:999px;box-shadow:0 4px 12px rgba(17,36,61,.16);cursor:pointer;animation:interp-new-answer-in 150ms ease-out}
+.interp-new-answer:focus-visible{outline:2px solid var(--admin-accent);outline-offset:2px}
+@keyframes interp-new-answer-in{from{opacity:0}to{opacity:1}}
+.interp-composer{display:flex;flex-direction:column;gap:8px;margin:0;padding:16px;background:#fff;border-top:1px solid #dde1e7}
+.interp-composer:first-child{border-top:none}
+/* Karte ohne Runden: keine Trennlinie. Hängt am Kartenmodifier, nicht an `:first-child`, weil
+   die Live-Region (62-05) als Kind der Karte vor den Composer rückt. */
+.interp-thread-card--composer-only .interp-composer{border-top:none}
+.interp-composer-label{font-size:14px;font-weight:600;line-height:1.2;color:var(--admin-ink)}
+.interp-composer-input{display:block;width:100%;box-sizing:border-box;margin:0;padding:8px;font:inherit;font-size:16px;font-weight:400;line-height:1.5;color:#203244;background:#fff;border:1px solid var(--admin-line);border-radius:8px;resize:vertical}
+.interp-composer-input:focus-visible{outline:2px solid var(--admin-accent);outline-offset:2px}
+.interp-composer-input:disabled{background:#f7f7f7;color:#4b5d71;cursor:not-allowed}
+.interp-composer-meta{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.interp-composer-hint{flex:1 1 auto;min-width:0;margin:0;font-size:14px;font-weight:400;line-height:1.5;color:#4b5d71;overflow-wrap:anywhere}
+.interp-composer-count{flex:none;margin-left:auto;font-size:14px;font-weight:400;line-height:1.5;color:#4b5d71;font-variant-numeric:tabular-nums}
+.interp-composer .interp-composer-feedback{margin:0}
+/* 62.1-WR-06/D-11: Der Fehlerblock ist programmatisches Fokusziel (tabIndex -1) und trägt den
+   Bestandsring — sonst landet ein Tastaturnutzer auf einem unsichtbaren Ziel (WCAG 2.4.7). */
+.interp-composer-feedback:focus-visible{outline:2px solid var(--admin-accent);outline-offset:2px}
+.interp-composer-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.interp-composer-send{min-height:44px;padding:8px 16px;font:inherit;font-size:16px;font-weight:600;line-height:1.2;color:#fff;background:var(--admin-accent);border:1px solid var(--admin-accent);border-radius:8px;cursor:pointer}
+.interp-composer-send:hover:not(:disabled){filter:brightness(.92)}
+.interp-composer-send:focus-visible{outline:2px solid var(--admin-accent);outline-offset:2px}
+.interp-composer-send:disabled{opacity:.6;cursor:not-allowed}
+.interp-thread-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:16px;margin:8px 0 0}
+.interp-pdf-button{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;padding:4px;background:none;border:none;cursor:pointer}
+.interp-pdf-button img{width:28px;height:28px}
+.interp-pdf-button:focus-visible{outline:2px solid var(--admin-accent);outline-offset:2px}
+.interp-delete-button{min-height:44px;padding:8px 16px;font:inherit;font-size:14px;font-weight:600;line-height:1.2;color:#b42318;background:#fff0f0;border:1px solid #f5c6c6;border-radius:8px;cursor:pointer}
+.interp-delete-button:focus-visible{outline:2px solid var(--admin-accent);outline-offset:2px}
+.interp-delete-button:disabled{opacity:.6;cursor:not-allowed}
+/* D-18: sichtbarer Grund der History-Sperre, xs-Abstand (4px) unter der Select-Zeile. Der Text
+   ist eine Konstante ohne Nutzerdaten (T-62-14) und im Druck ausgeblendet. */
+.interp-history-lock{margin:4px 0 0;font-size:14px;font-weight:400;line-height:1.5;color:#4b5d71}
+/* 62.1-D-11: Die Sperrzeile behält ihre Höhe; nur die Sichtbarkeit wechselt (kein Reflow, kein
+   46-px-Sprung). Kein display:none, keine min-height, keine Absolutpositionierung. */
+.interp-history-lock[data-visible="false"]{visibility:hidden}
+/* Schmales Layout (D-07, CHAT-12): unter 800 px Höhe des Viewports wird die Scrollfläche auf
+   `min(420px, 50dvh)` begrenzt (Fallback-Paar wie `shell.css` `100vh`/`100dvh`). `screen` ist
+   Pflicht — A4 im Druck ist ≈ 794 px breit und träfe sonst die schmale Regel. Kein
+   `overscroll-behavior`: am Ende der Fläche scrollt die Geste die Seite weiter. */
+@media screen and (max-width:800px){
+  .interp-thread-scroll{max-height:420px;max-height:min(420px,50dvh)}
+}
+/* D-15: Die einzige neue Bewegung ist das 150-ms-Einblenden des Knopfs; die Plattformpräferenz
+   schaltet sie ab. Den Sprung selbst setzt `matchMedia` in JS auf `auto` (keine CSS-Seite). */
+@media (prefers-reduced-motion:reduce){
+	.interp-new-answer{animation:none}
+}
+@media print{
+  .interp-thread-card{margin:0;border:none;border-radius:0;background:none;overflow:visible}
+  .interp-composer,.interp-new-answer-dock,.interp-thread-actions,.interp-history-lock{display:none}
+}
+
 /* ── Phase 54.2: erzwungener Passwortwechsel ──
    Eigene, hüllenlose Seite: kein Menü, kein Footer. Die Regeln stehen hier und NICHT in
    shell.css — shell.css ist die gemeinsame Hülle von App und statischem Wiki (Parity-Gate). */

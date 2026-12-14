@@ -4,9 +4,16 @@ import { usePersonSelection } from '../contexts/PersonSelectionContext'
 import { useLogoutCleanup } from '../utils/logoutCache'
 import { formatDateTimeValue } from '../utils/dateTime'
 import { useInterpretationStream } from './useInterpretationStream'
+import { formatStreamErrorMessage } from '../utils/streamErrors'
 import { useChartCache } from './useChartCache'
 import { useFollowupManager } from './useFollowupManager'
+import { useInterpretationThread } from './useInterpretationThread'
 
+/**
+ * @param {object} options
+ * @param {string} options.graphicEndpoint - Chart-Endpunkt der Seite
+ * @param {string} options.cacheKeyPrefix - Cache-Präfix des Chart-Bildes
+ */
 export function useInterpretationPage({ graphicEndpoint, cacheKeyPrefix }) {
   const [resp, setResp] = useState(null)
   const [showAdvanced, setShowAdvanced] = useState(false)
@@ -24,7 +31,6 @@ export function useInterpretationPage({ graphicEndpoint, cacheKeyPrefix }) {
       : 'UTC'
   )
   const [datetimeLocal, setDatetimeLocal] = useState('')
-  const [cachedSummary, setCachedSummary] = useState('')
   const [showSummary, setShowSummary] = useState(false)
   const [additionalQuestion, setAdditionalQuestion] = useState('')
   const [activeInterpretationId, setActiveInterpretationId] = useState(null)
@@ -57,11 +63,10 @@ export function useInterpretationPage({ graphicEndpoint, cacheKeyPrefix }) {
   const chartHooks = useChartCache({ graphicEndpointPath: graphicEndpoint, cacheKeyPrefix })
 
   const followupHooks = useFollowupManager()
+  const thread = useInterpretationThread()
 
   const loading = isStreaming || followupHooks.isFollowupLoading
 
-  const streamedSummaryRef = useRef('')
-  const summaryRef = useRef(null)
   const hasInitializedSelectionResetRef = useRef(false)
 
   useEffect(() => {
@@ -81,20 +86,21 @@ export function useInterpretationPage({ graphicEndpoint, cacheKeyPrefix }) {
   }, [chartHooks.imageUrlRef])
 
   useEffect(() => {
-    setCachedSummary('')
     setShowSummary(false)
-    followupHooks.setFollowups([])
     followupHooks.setCurrentFollowup('')
-  }, [])
+    thread.reset()
+    // Nur die stabile Mutator-Referenz, nie `thread` als Ganzes: das Hook-API ist ein
+    // unmemoisiertes Objektliteral und wechselt bei jedem Render.
+  }, [thread.reset])
 
   const combinedLogoutCleanup = useMemo(() => {
     const fn = () => {
       chartHooks.handleLogoutCleanup()
       setResp(null)
-      setCachedSummary('')
+      thread.reset()
     }
     return fn
-  }, [chartHooks.handleLogoutCleanup])
+  }, [chartHooks.handleLogoutCleanup, thread.reset])
 
   useLogoutCleanup(combinedLogoutCleanup)
 
@@ -105,18 +111,14 @@ export function useInterpretationPage({ graphicEndpoint, cacheKeyPrefix }) {
     prevProfileIdRef.current = profile?.id
   }, [profile?.id, combinedLogoutCleanup])
 
-  const baseSummary =
-    resp && resp.data && (resp.data.summary || resp.data.summary_html)
-      ? (resp.data.summary || resp.data.summary_html)
-      : 'Kein Summary vorhanden'
-  const summaryError =
-    resp && resp.ok === false
-      ? (resp.error || resp.data?.detail || 'Analyse konnte nicht geladen werden')
-      : ''
-  const summaryContent = cachedSummary || baseSummary
-  const summaryText = summaryError
-    ? ''
-    : (loading && !cachedSummary && !resp?.data?.summary ? '' : summaryContent)
+  // Die eine Quelle der Erstfehler-Meldung: Detail bzw. Standardmeldung der Fehlerart, bei
+  // `429` plus Wiederfreigabezeile (G1, D-09).
+  const summaryError = formatStreamErrorMessage(resp)
+
+  // Der HTTP-Status der Erstantwort, getrennt vom Text: `InterpretationThread` leitet daraus den
+  // einen Upsell-Slot der Erstantwort ab (D-09/D-15). Bleibt `null`, solange die Seiten
+  // `resp.status` nicht setzen — dann rendert die Komponente nichts.
+  const summaryErrorStatus = resp && resp.ok === false ? (resp.status ?? null) : null
 
   return {
     resp, setResp,
@@ -125,7 +127,6 @@ export function useInterpretationPage({ graphicEndpoint, cacheKeyPrefix }) {
     hour, setHour, minute, setMinute, second, setSecond,
     latitude, setLatitude, longitude, setLongitude,
     timezone, setTimezone, datetimeLocal, setDatetimeLocal,
-    cachedSummary, setCachedSummary,
     showSummary, setShowSummary,
     additionalQuestion, setAdditionalQuestion,
     activeInterpretationId, setActiveInterpretationId,
@@ -136,17 +137,17 @@ export function useInterpretationPage({ graphicEndpoint, cacheKeyPrefix }) {
     startStream, isStreaming,
     loading,
     ...chartHooks,
-    followups: followupHooks.followups,
-    setFollowups: followupHooks.setFollowups,
     currentFollowup: followupHooks.currentFollowup,
     setCurrentFollowup: followupHooks.setCurrentFollowup,
     isFollowupLoading: followupHooks.isFollowupLoading,
     submitFollowup: followupHooks.submitFollowup,
-    maxFollowupsReached: followupHooks.maxFollowupsReached,
-    streamedSummaryRef,
-    summaryRef,
+    composerError: followupHooks.composerError,
+    thread,
+    followupCount: thread.followupCount,
+    maxFollowupsReached: thread.maxFollowupsReached,
     hasInitializedSelectionResetRef,
     combinedLogoutCleanup,
-    baseSummary, summaryError, summaryContent, summaryText,
+    summaryError,
+    summaryErrorStatus,
   }
 }
