@@ -7,7 +7,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/de/1.0.0/); die interne Me
 dokumentiert ältere Versionen. Ab `1.1` folgt die Nummerierung den öffentlichen Releases; `v3.1`
 und `v3.2` darunter tragen noch die interne Meilenstein-Nummer.
 
-## [1.3] — unveröffentlicht
+## [1.3.1] — 2026-12-23
+
+Reines Sicherheitsupdate. An Bedienung, Daten und Konfiguration ändert sich nichts.
+
+### Sicherheit
+
+- **Kritische Lücke im Entwicklungsserver geschlossen:** Vite ist auf 7.3.8 angehoben
+  (`GHSA-p4f5-76q4-ffq7`). Betroffen sind Installationen, die mit `DEBUG=true` laufen und aus dem
+  Netz erreichbar sind: Dort konnte über den Entwicklungsserver fremder Code ausgeführt werden.
+  Solche Installationen bitte umgehend aktualisieren; öffentlich erreichbare Server sollten
+  grundsätzlich mit `DEBUG=false` laufen.
+- **`semver` auf 6.3.2 angehoben** (`GHSA-rfgr-cjwv-66j6`): betrifft nur Entwicklungswerkzeuge.
+
+## [1.3] — 2026-12-14
 
 ### Behoben
 
