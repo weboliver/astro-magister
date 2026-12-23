@@ -142,7 +142,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Astronex API",
     description="Ephemeris and astrological calculations using Swiss Ephemeris 2025",
-    version="1.3",
+    version="1.3.1",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -168,7 +168,7 @@ home_dir = Path.home().joinpath('.astronex')
 home_dir.mkdir(parents=True, exist_ok=True)
 app.home_dir = str(home_dir)
 app.config_file = 'cfg.ini'
-app.version = '1.3'
+app.version = '1.3.1'
 
 turnstile_secret = app_config.get_env_setting("TURNSTILE_SECRET_KEY")
 if _is_placeholder_secret(turnstile_secret):
@@ -226,7 +226,7 @@ app.include_router(interpretations_router)
 def read_root():
     return {
         "name": "Astro-Magister API",
-        "version": "1.3",
+        "version": "1.3.1",
         "description": "Ephemeris and astrological calculations"}
 
 @app.get("/health", tags=["system"])
