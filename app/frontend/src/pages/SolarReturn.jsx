@@ -233,6 +233,12 @@ export default function SolarReturn() {
     setLocalLoading(true); setResp(null)
     setGraphicError('')
     thread.reset()
+    // 68.1 D-04: Titel aus derselben Payload-Momentaufnahme wie der Stream-Request.
+    thread.setTitleSource({
+      contextType: 'solar',
+      personAId: currentPayload.person_id,
+      year: currentPayload.target_year,
+    })
     // Der Stream gehört zum Kontext dieses Klicks: nach einem Personenwechsel, Logout oder
     // dem Laden einer anderen Auswertung sind seine Rückrufe wirkungslos.
     const session = thread.bind()
@@ -260,6 +266,7 @@ export default function SolarReturn() {
           metaData = data
           if (session.isLive()) setResp({ ok: true, data: { ...data, summary: streamedSummary } })
         },
+        onStatus: () => session.markThinking(),
         onSummaryDelta: (content) => {
           streamedSummary += content
           session.appendDelta(content)
@@ -340,7 +347,7 @@ export default function SolarReturn() {
   }, [
     additionalQuestion, currentFollowup, maxFollowupsReached, currentPayload, computeCacheKey,
     graphicSrc, displayGraphic, persistPayload, activeInterpretationId, submitFollowup,
-    thread.reset, thread.bind,
+    thread.reset, thread.setTitleSource, thread.bind,
   ])
 
   // Die eine Quelle der Erstfehler-Meldung (D-09): Detail bzw. Standardmeldung der Fehlerart,

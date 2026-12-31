@@ -1,9 +1,12 @@
 /**
  * useInterpretationThread.js - Runden-State einer Auswertung (CHAT-02, CHAT-03)
  * @module useInterpretationThread
- * @description Hält die Rundenliste und bietet genau acht Mutatoren. `cachedSummary`,
- *              `followupCount` und `maxFollowupsReached` sind abgeleitet statt eigener State —
- *              eine Wahrheit über eine Runde, kein zweiter Zähler. Die Mutatoren sind stabile
+ * @description Hält die Rundenliste, die Titelquelle der Antwort (`titleSource`, 68.1 D-04) und
+ *              bietet genau acht Mutatoren. `cachedSummary`, `followupCount` und
+ *              `maxFollowupsReached` sind abgeleitet statt eigener State — eine Wahrheit über
+ *              eine Runde, kein zweiter Zähler. `initFromHistory(messages, titleSource)` setzt
+ *              Runden und Titelquelle gemeinsam; `reset()` leert beides, `clear()`/`discard()`
+ *              und `dropLastRound` leeren nur Runden. Die Mutatoren sind stabile
  *              `useCallback`-Referenzen mit leerem Abhängigkeitsarray, damit Effekte, Memos und
  *              Reset-Blöcke an ihre Identität binden können; das Rückgabeobjekt selbst ist
  *              bewusst nicht memoisiert (House-Style: `useChartData` gibt ebenfalls ein
@@ -36,17 +39,21 @@ const MAX_FOLLOWUPS = 10
 
 /** Legt die erste, noch leere Runde an (Erstantwort-Stream ohne vorherige Frage). */
 function createPendingRound() {
-  return { n: 1, position: null, kind: 'initial', question: '', answer: '', streaming: true }
+  return { n: 1, position: null, kind: 'initial', question: '', answer: '', streaming: true, thinking: false }
 }
 
 export function useInterpretationThread() {
   const [rounds, setRounds] = useState([])
+  // Antwort-Momentaufnahme des Titels (68.1 D-04): wird beim Absenden bzw. beim Laden aus dem
+  // Verlauf gesetzt und bleibt unabhängig vom Formularzustand stehen.
+  const [titleSource, setTitleSource] = useState(null)
   // Zählt Kontextwechsel. Ein Ref, kein State: der Wechsel selbst braucht keinen Render.
   const generationRef = useRef(0)
 
-  const initFromHistory = useCallback((messages) => {
+  const initFromHistory = useCallback((messages, initialTitleSource = null) => {
     generationRef.current += 1
     setRounds(buildRounds(messages))
+    setTitleSource(initialTitleSource)
   }, [])
 
   // Leert die Liste, ohne den Kontext zu wechseln — für eine Sitzung, die ihre eigene
@@ -60,6 +67,7 @@ export function useInterpretationThread() {
   const reset = useCallback(() => {
     generationRef.current += 1
     clear()
+    setTitleSource(null)
   }, [clear])
 
   /**
@@ -93,11 +101,24 @@ export function useInterpretationThread() {
     })
   }, [])
 
+  // Denk-Status (70.1 D-08): markiert die letzte Runde als denkend, solange noch kein
+  // Text kam. Bei leerer Liste wirkungslos — der Status darf keine Runde erfinden.
+  const markThinking = useCallback(() => {
+    setRounds((prev) => {
+      if (prev.length === 0) return prev
+      const last = prev[prev.length - 1]
+      if (last.thinking === true) return prev
+      const next = [...prev]
+      next[next.length - 1] = { ...last, thinking: true }
+      return next
+    })
+  }, [])
+
   const appendDelta = useCallback((chunk) => {
     setRounds((prev) => {
       const next = prev.length === 0 ? [createPendingRound()] : [...prev]
       const last = next[next.length - 1]
-      next[next.length - 1] = { ...last, answer: last.answer + chunk }
+      next[next.length - 1] = { ...last, answer: last.answer + chunk, thinking: false }
       return next
     })
   }, [])
@@ -113,6 +134,7 @@ export function useInterpretationThread() {
         ...last,
         answer: fullText ? fullText : last.answer,
         streaming: false,
+        thinking: false,
       }
       return next
     })
@@ -133,6 +155,7 @@ export function useInterpretationThread() {
       next[next.length - 1] = {
         ...last,
         streaming: false,
+        thinking: false,
         status: kind === ERROR_KIND.ABORTED ? 'aborted' : 'error',
         error: {
           kind,
@@ -161,8 +184,8 @@ export function useInterpretationThread() {
   /**
    * Bindet einen Stream an den aktuellen Anzeigekontext.
    * @returns {{isLive: () => boolean, appendQuestion: Function, beginAnswer: Function,
-   *            appendDelta: Function, endAnswer: Function, failRound: Function,
-   *            dropLastRound: Function, discard: Function}} Mutatoren, die
+   *            appendDelta: Function, markThinking: Function, endAnswer: Function,
+   *            failRound: Function, dropLastRound: Function, discard: Function}} Mutatoren, die
    *          nach einem Kontextwechsel (`reset`/`initFromHistory`) nichts mehr tun
    */
   const bind = useCallback(() => {
@@ -174,13 +197,14 @@ export function useInterpretationThread() {
       appendQuestion: guard(appendQuestion),
       beginAnswer: guard(beginAnswer),
       appendDelta: guard(appendDelta),
+      markThinking: guard(markThinking),
       endAnswer: guard(endAnswer),
       failRound: guard(failRound),
       dropLastRound: guard(dropLastRound),
       // Verwirft die gesamte Anzeige, ohne die Sitzung zu beenden (nur Erstpfad).
       discard: guard(clear),
     }
-  }, [appendQuestion, beginAnswer, appendDelta, endAnswer, failRound, dropLastRound, clear])
+  }, [appendQuestion, beginAnswer, appendDelta, markThinking, endAnswer, failRound, dropLastRound, clear])
 
   const cachedSummary = useMemo(
     () => rounds
@@ -200,6 +224,8 @@ export function useInterpretationThread() {
 
   return {
     rounds,
+    titleSource,
+    setTitleSource,
     // Kontextwechsel-Signal für die Scrollfläche (D-11): steigt ausschließlich in `reset()`
     // und `initFromHistory()`. Kein State, keine zweite Wahrheit — der Render, den `setRounds`
     // ohnehin auslöst, liest den neuen Wert.
@@ -208,6 +234,7 @@ export function useInterpretationThread() {
     appendQuestion,
     beginAnswer,
     appendDelta,
+    markThinking,
     endAnswer,
     failRound,
     dropLastRound,

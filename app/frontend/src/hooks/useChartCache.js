@@ -21,12 +21,28 @@ const _chartCache = new Map()
  * @param {object} options
  * @param {string} options.graphicEndpointPath - API endpoint for graphic (e.g. '/horoscope/graphic')
  * @param {string} options.cacheKeyPrefix - Namespace prefix for cache key isolation (e.g. 'horoscope')
+ * @param {string|number|null} [options.cacheKeyExtra] - Extra cache-key part only, never sent in the request body
+ * @param {boolean} [options.detailedErrors] - Expose structured API error info via `imageErrorInfo`
  * @returns {object} Full chart cache interface
  */
-export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
+export function useChartCache({
+  graphicEndpointPath,
+  cacheKeyPrefix,
+  cacheKeyExtra = null,
+  detailedErrors = false,
+}) {
   const [chartImage, setChartImage] = useState(null)
   const [imageLoading, setImageLoading] = useState(false)
-  const [imageError, setImageError] = useState('')
+  const [imageError, setImageErrorState] = useState('')
+  // B-1: structured error {kind, status, detail} only when `detailedErrors` is on, otherwise null.
+  const [imageErrorInfo, setImageErrorInfo] = useState(null)
+
+  // Existing pages call `setImageError('')` to clear an error; the wrapper clears the
+  // structured error info at the same time so both stay in sync.
+  const setImageError = useCallback((value) => {
+    if (value === '') setImageErrorInfo(null)
+    setImageErrorState(value)
+  }, [])
 
   const chartCacheRef = useRef(_chartCache)
   const graphicAbortRef = useRef(null)
@@ -96,8 +112,9 @@ export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
       ...payload,
       width: size,
       height: size,
+      ...(cacheKeyExtra != null ? { extra: cacheKeyExtra } : {}),
     })
-  }, [cacheKeyPrefix])
+  }, [cacheKeyPrefix, cacheKeyExtra])
 
   /**
    * Fetches the chart graphic from the backend, caching the result.
@@ -116,6 +133,7 @@ export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
 
     setImageLoading(true)
     setImageError('')
+    setImageErrorInfo(null)
 
     try {
       const size = computeGraphicSize()
@@ -147,9 +165,17 @@ export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
       )
 
       if (!graphicResp.ok) {
-        throw new Error(`Graphic request failed (${graphicResp.status})`)
+        // B-1: keep the API's text (string detail only; a pydantic 422 list becomes null) and
+        // attach it to the error so `detailedErrors` can surface it. Message stays unchanged.
+        const body = await graphicResp.json().catch(() => null)
+        const detail = typeof body?.detail === 'string' ? body.detail : null
+        const err = new Error(`Graphic request failed (${graphicResp.status})`)
+        err.status = graphicResp.status
+        err.detail = detail
+        throw err
       }
 
+      setImageErrorInfo(null)
       const blob = await graphicResp.blob()
       chartCacheRef.current.set(cacheKey, { blob })
 
@@ -171,15 +197,27 @@ export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
       // Never clear a successor's controller: only our own abort handle belongs to this call.
       if (graphicAbortRef.current === controller) graphicAbortRef.current = null
     } catch (err) {
-      if (err.name === 'AbortError') {
+      // Ein `.catch` beim Lesen des Fehler-Bodys kann den AbortError verschlucken; deshalb
+      // zählt neben dem Namen auch das Abort-Signal des eigenen Controllers.
+      if (err.name === 'AbortError' || controller.signal.aborted) {
         console.debug('[useChartCache] fetchGraphic aborted')
-      } else {
-        setImageError(err.message || 'Graphic konnte nicht geladen werden')
+        return
+      }
+      setImageError(err.message || 'Graphic konnte nicht geladen werden')
+      if (detailedErrors) {
+        setImageErrorInfo(
+          err.status
+            ? { kind: 'http', status: err.status, detail: err.detail ?? null }
+            : { kind: 'network', status: null, detail: null },
+        )
       }
     } finally {
-      setImageLoading(false)
+      // Ein abgelöster Abruf darf den Ladezustand seines Nachfolgers nicht beenden.
+      if (graphicAbortRef.current === controller || graphicAbortRef.current === null) {
+        setImageLoading(false)
+      }
     }
-  }, [graphicEndpointPath, computeGraphicSize, computeCacheKey, displayChartBlob])
+  }, [graphicEndpointPath, computeGraphicSize, computeCacheKey, displayChartBlob, detailedErrors, setImageError])
 
   /**
    * Clears the module-level cache, resets all state, revokes blob URLs.
@@ -190,11 +228,12 @@ export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
     chartCacheRef.current.clear()
     setChartImage(null)
     setImageError('')
+    setImageErrorInfo(null)
     activeChartCacheKeyRef.current = null
     latestRequestKeyRef.current = null
     imageUrlRef.current = null
     revokeObjectUrlLater(previousUrl)
-  }, [revokeObjectUrlLater])
+  }, [revokeObjectUrlLater, setImageError])
 
   // ---------------------------------------------------------------------------
   // Cleanup on unmount
@@ -219,6 +258,7 @@ export function useChartCache({ graphicEndpointPath, cacheKeyPrefix }) {
     setImageLoading,
     imageError,
     setImageError,
+    imageErrorInfo,
     displayChartBlob,
     computeGraphicSize,
     computeCacheKey,

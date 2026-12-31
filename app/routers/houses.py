@@ -7,7 +7,7 @@ from app.services.ephemeris import julday, houses
 from app.services.horoscope_graphics import build_chart_from_request, draw_chart_png
 from app.static.zodiac_names import get_zodiac_name
 from app.schemas.datetime_models import DateTimeRequest, HousesResponse
-from pytz import timezone as pytz_timezone
+from app.services.tz_conversion import utc_julday_components
 from app.services import prompts
 from app.services.providers import get_chat_provider
 from app.services.perplexity import append_additional_question
@@ -19,7 +19,7 @@ from app.services import interpretation_store as _istore
 from app.schemas.interpretations import InterpretationCreate, MessageCreate as InterpMessageCreate
 
 router = APIRouter(tags=["houses"], dependencies=[Depends(require_authenticated_user)])
-from app.routers._sse_utils import missing_chart_data_event, stream_error_event
+from app.routers._sse_utils import STREAM_ERROR_DETAIL, _save_stream_result_sync, iter_with_thinking_status, missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 
 HOUSES_SYSTEM_PROMPT = "houses"
@@ -66,22 +66,15 @@ def _build_houses_response(request: DateTimeRequest) -> HousesResponse:
     Raises:
         HTTPException: If house calculation fails.
     """
-    # compute decimal hour in UT, honoring provided IANA timezone when present
-    decimal_hour = request.hour + request.minute / 60.0 + request.second / 3600.0
-    if getattr(request, 'timezone', None):
-        try:
-            local_dt = pytz_timezone(request.timezone).localize(
-                __import__('datetime').datetime(
-                    request.year, request.month, request.day,
-                    request.hour, request.minute, request.second
-                ), is_dst=True
-            )
-            ut = local_dt.astimezone(pytz_timezone('UTC'))
-            decimal_hour = ut.hour + ut.minute / 60.0 + ut.second / 3600.0
-        except Exception as e:
-            logger.warning(f"Timezone parse failed: {e}")
+    # UTC-Datum und UTC-Stunde als Paar (WR-07); unbekannte Zone -> lokale
+    # Wandzeit unveraendert (D-07), Antwortfelder bleiben lokal.
+    ut_year, ut_month, ut_day, decimal_hour = utc_julday_components(
+        request.year, request.month, request.day,
+        request.hour, request.minute, request.second,
+        getattr(request, 'timezone', None),
+    )
 
-    jd = julday(request.year, request.month, request.day, decimal_hour)
+    jd = julday(ut_year, ut_month, ut_day, decimal_hour)
     latitude = request.latitude
     longitude = request.longitude
     h = houses(jd, latitude, longitude)
@@ -143,7 +136,8 @@ def get_houses(request: DateTimeRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error calculating houses: {str(e)}")
+        logger.exception("Häuser konnten nicht berechnet werden")
+        raise HTTPException(status_code=400, detail="Die Häuser konnten nicht berechnet werden.")
 
 
 @router.post("/houses/stream")
@@ -161,7 +155,7 @@ async def get_houses_stream(payload: DateTimeRequest, request: Request):
     provider = None
     summary_prompt = ""
     try:
-        result = _build_houses_response(payload)
+        result = await asyncio.to_thread(_build_houses_response, payload)
         response_data = result.model_dump()
         summary_data = response_data.pop("summary")
         if summary_data:
@@ -174,7 +168,12 @@ async def get_houses_stream(payload: DateTimeRequest, request: Request):
             provider = get_chat_provider(role_type=role_name)
             cached_summary = provider.get_cached(summary_prompt, HOUSES_SYSTEM_PROMPT)
             if cached_summary is None:
-                rate_limit = check_ai_rate_limit(request, user_id=user['id'] if user else None, feature='houses')
+                rate_limit = await asyncio.to_thread(
+                    check_ai_rate_limit,
+                    request,
+                    user_id=user['id'] if user else None,
+                    feature='houses',
+                )
                 if not rate_limit.allowed:
                     log_auth_event(
                         event_type='ai_rate_limited',
@@ -194,7 +193,7 @@ async def get_houses_stream(payload: DateTimeRequest, request: Request):
         raise
     except Exception as e:
         logger.exception("Error preparing /houses/stream")
-        raise HTTPException(status_code=400, detail=f"Error calculating houses: {str(e)}")
+        raise HTTPException(status_code=400, detail="Die Häuser konnten nicht berechnet werden.")
 
     async def event_stream():
         if not summary_prompt:
@@ -206,75 +205,19 @@ async def get_houses_stream(payload: DateTimeRequest, request: Request):
 
         yield _sse_event("meta", response_data)
 
-        if cached_summary is not None:
+        if cached_summary is not None and cached_summary.strip():
             yield _sse_event("done", {"summary": cached_summary})
             if user:
                 try:
-                    db = get_session()
-                    try:
-                        _interp_id = _istore.save_or_append_stream_result(
-                            db,
-                            user_id=user['id'],
-                            interpretation_id=getattr(payload, 'interpretation_id', None),
-                            user_question=getattr(payload, 'additional_question', None) or "",
-                            query_content=summary_prompt or "",
-                            assistant_content=cached_summary,
-                            user_persons_id=getattr(payload, 'person_id', None),
-                            context_type="houses",
-                            model=provider.model_name,
-                            interp_year=payload.year,
-                            interp_month=payload.month,
-                            interp_day=payload.day,
-                            interp_hour=getattr(payload, 'hour', None),
-                            interp_minute=getattr(payload, 'minute', None),
-                            location_latitude=getattr(payload, 'latitude', None),
-                            location_longitude=getattr(payload, 'longitude', None),
-                        )
-                        yield _sse_event("saved", {"interpretation_id": _interp_id})
-                    finally:
-                        db.close()
-                except Exception:
-                    logger.exception("Failed to save cached interpretation for houses")
-            return
-
-        try:
-            async for chunk in provider.stream_completion(
-                summary=summary_prompt,
-                system_prompt=HOUSES_SYSTEM_PROMPT,
-            ):
-                summary_parts.append(chunk)
-                yield _sse_event("summary_delta", {"content": chunk})
-
-            if not summary_parts:
-                try:
-                    logger.debug("No streamed chunks received, invoking synchronous fallback for houses")
-                    text = await asyncio.to_thread(
-                        provider.chat_completion,
-                        summary_prompt,
-                        HOUSES_SYSTEM_PROMPT,
-                    )
-                    summary_parts = [text]
-                    logger.debug("Fallback returned length=%d", len(text))
-                except Exception:
-                    logger.exception("Synchronous fallback to chat_completion failed for houses")
-
-            full_summary = "".join(summary_parts)
-            try:
-                provider.cache_result(summary_prompt, HOUSES_SYSTEM_PROMPT, full_summary)
-            except Exception:
-                logger.exception("Failed to set cache for houses")
-
-            yield _sse_event("done", {"summary": full_summary})
-            try:
-                db = get_session()
-                try:
-                    _interp_id = _istore.save_or_append_stream_result(
-                        db,
+                    _interp_id = await asyncio.to_thread(
+                        _save_stream_result_sync,
+                        _istore,
+                        get_session,
                         user_id=user['id'],
                         interpretation_id=getattr(payload, 'interpretation_id', None),
                         user_question=getattr(payload, 'additional_question', None) or "",
                         query_content=summary_prompt or "",
-                        assistant_content=full_summary,
+                        assistant_content=cached_summary,
                         user_persons_id=getattr(payload, 'person_id', None),
                         context_type="houses",
                         model=provider.model_name,
@@ -287,8 +230,71 @@ async def get_houses_stream(payload: DateTimeRequest, request: Request):
                         location_longitude=getattr(payload, 'longitude', None),
                     )
                     yield _sse_event("saved", {"interpretation_id": _interp_id})
-                finally:
-                    db.close()
+                except Exception:
+                    logger.exception("Failed to save cached interpretation for houses")
+            return
+
+        try:
+            async for kind, chunk in iter_with_thinking_status(
+                provider,
+                provider.stream_completion(
+                    summary=summary_prompt,
+                    system_prompt=HOUSES_SYSTEM_PROMPT,
+                ),
+            ):
+                if kind == "status":
+                    yield _sse_event("status", {"phase": "thinking"})
+                    continue
+                summary_parts.append(chunk)
+                yield _sse_event("summary_delta", {"content": chunk})
+
+            if not summary_parts:
+                logger.debug("No streamed chunks received, invoking synchronous fallback for houses")
+                # Fehler des einmaligen Fallbacks laufen in den äußeren `except` und
+                # erreichen den Browser als bewusst formulierter Provider-Text bzw.
+                # STREAM_ERROR_DETAIL — nicht als stiller leerer Stream.
+                text = await asyncio.to_thread(
+                    provider.chat_completion,
+                    summary_prompt,
+                    HOUSES_SYSTEM_PROMPT,
+                )
+                summary_parts = [text]
+                logger.debug("Fallback returned length=%d", len(text))
+
+            full_summary = "".join(summary_parts)
+            if not full_summary.strip():
+                yield _sse_event("error", {"detail": STREAM_ERROR_DETAIL})
+                return
+            try:
+                provider.cache_result(summary_prompt, HOUSES_SYSTEM_PROMPT, full_summary)
+            except Exception:
+                logger.exception("Failed to set cache for houses")
+
+            yield _sse_event("done", {"summary": full_summary})
+            try:
+                _interp_id = await asyncio.to_thread(
+                    _save_stream_result_sync,
+                    _istore,
+                    get_session,
+                    user_id=user['id'],
+                    interpretation_id=getattr(payload, 'interpretation_id', None),
+                    user_question=getattr(payload, 'additional_question', None) or "",
+                    query_content=summary_prompt or "",
+                    assistant_content=full_summary,
+                    user_persons_id=getattr(payload, 'person_id', None),
+                    context_type="houses",
+                    model=provider.model_name,
+                    thinking_blocks=getattr(provider, "collected_thinking_blocks", []),
+                    thinking_reasoning_effort=getattr(provider, "reasoning_effort", None),
+                    interp_year=payload.year,
+                    interp_month=payload.month,
+                    interp_day=payload.day,
+                    interp_hour=getattr(payload, 'hour', None),
+                    interp_minute=getattr(payload, 'minute', None),
+                    location_latitude=getattr(payload, 'latitude', None),
+                    location_longitude=getattr(payload, 'longitude', None),
+                )
+                yield _sse_event("saved", {"interpretation_id": _interp_id})
             except Exception:
                 logger.exception("Failed to save interpretation after houses stream")
         except Exception as exc:
@@ -328,4 +334,5 @@ def get_houses_graphic(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Error rendering houses graphic: {exc}")
+        logger.exception("Häusergrafik konnte nicht erstellt werden")
+        raise HTTPException(status_code=500, detail="Die Häusergrafik konnte nicht erstellt werden.")

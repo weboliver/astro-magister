@@ -86,9 +86,9 @@ export async function deleteInterpretation(id) {
  *
  * @param {number} interpretationId
  * @param {string} question
- * @param {{ onDelta: (chunk: string) => void, onDone: (summary: string) => void, onError: (err: Error) => void }} callbacks
+ * @param {{ onDelta: (chunk: string) => void, onDone: (summary: string) => void, onError: (err: Error) => void, onStatus?: (phase: string) => void }} callbacks
  */
-export async function streamFollowup(interpretationId, question, { onDelta, onDone, onError } = {}) {
+export async function streamFollowup(interpretationId, question, { onDelta, onDone, onError, onStatus } = {}) {
   let resp
   try {
     resp = await postStream(`/interpretations/${interpretationId}/messages`, { content: question })
@@ -142,7 +142,9 @@ export async function streamFollowup(interpretationId, question, { onDelta, onDo
         if (!parsed) continue
         const { event, data } = parsed
 
-        if (event === 'summary_delta') {
+        if (event === 'status') {
+          if (data?.phase === 'thinking' && onStatus) onStatus(data.phase)
+        } else if (event === 'summary_delta') {
           if (onDelta) onDelta(data?.content || '')
         } else if (event === 'done') {
           sawDone = true

@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.routers.auth import require_authenticated_user
@@ -11,6 +13,7 @@ from app.schemas.datetime_models import (
 )
 from app.services.ephemeris import julday, revjul, sidtime
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["date-time"], dependencies=[Depends(require_authenticated_user)])
 
 
@@ -61,7 +64,8 @@ def get_julday(request: JuldayRequest):
         jd = julday(request.year, request.month, request.day, decimal_hour)
         return JuldayResponse(julian_day=jd)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error calculating Julian Day: {str(e)}")
+        logger.exception("Julianischer Tag konnte nicht berechnet werden")
+        raise HTTPException(status_code=400, detail="Der Julianische Tag konnte nicht berechnet werden.")
 
 
 @router.post("/revjul", response_model=DateResponse)
@@ -90,7 +94,8 @@ def get_revjul(request: RevjulRequest):
             second=second_int,
         )
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error converting Julian Day: {str(e)}")
+        logger.exception("Julianischer Tag konnte nicht umgerechnet werden")
+        raise HTTPException(status_code=400, detail="Der Julianische Tag konnte nicht umgerechnet werden.")
 
 
 @router.post("/sidtime", response_model=SidtimeResponse)
@@ -122,4 +127,5 @@ def get_sidtime(request: DateTimeRequest):
             sidereal_time=st,
         )
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error calculating sidereal time: {str(e)}")
+        logger.exception("Sternzeit konnte nicht berechnet werden")
+        raise HTTPException(status_code=400, detail="Die Sternzeit konnte nicht berechnet werden.")

@@ -135,6 +135,28 @@ function guarded(page) {
 }
 
 /**
+ * Geschützte Zwei-Personen-Seite: eigener `SynastrySelectionProvider` um die Seite (Person A
+ * global, Person B in `localStorage`). Beide Seiten behalten ihren eigenen Provider, damit der
+ * Auswahlkontext beim Seitenwechsel wie bisher bestehen bleibt.
+ */
+function dualPersonRoute(page) {
+  return {
+    path: page.path.slice(1),
+    element: <RequireAccess level={guardLevel(page)} />,
+    children: [
+      {
+        element: (
+          <SynastrySelectionProvider>
+            <Outlet />
+          </SynastrySelectionProvider>
+        ),
+        children: [{ index: true, ...toRoute(page) }],
+      },
+    ],
+  }
+}
+
+/**
  * Routentabelle als Array. Eine Layout-Route (AppShell) hält Nav, `<main>` und Footer; alle
  * Seiten sind ihre Kinder — auch die 404-Route, damit unbekannte Adressen die Hülle behalten.
  * @type {Array<Object>}
@@ -165,21 +187,9 @@ export const routes = [
           publicRoute(pages.wikiEntry),
           guarded(pages.horoscope),
           guarded(pages.mondknoten),
-          {
-            // Der Synastrie-Auswahlkontext bleibt beim Seitenwechsel bestehen (heutiges Verhalten).
-            path: pages.synastrie.path.slice(1),
-            element: <RequireAccess level={guardLevel(pages.synastrie)} />,
-            children: [
-              {
-                element: (
-                  <SynastrySelectionProvider>
-                    <Outlet />
-                  </SynastrySelectionProvider>
-                ),
-                children: [{ index: true, ...toRoute(pages.synastrie) }],
-              },
-            ],
-          },
+          // Der Synastrie-Auswahlkontext bleibt beim Seitenwechsel bestehen (heutiges Verhalten).
+          dualPersonRoute(pages.synastrie),
+          dualPersonRoute(pages.combinTransite),
           guarded(pages.transits),
           guarded(pages.solar),
           guarded(pages.agepoints),

@@ -27,6 +27,7 @@ if load_dotenv:
     load_dotenv(env_path)
 
 from app import config as app_config
+from app.version import APP_VERSION
 from app.services.auth_security import _is_placeholder_secret
 from app.routers.date_time import router as date_time_router
 from app.routers.positions import router as positions_router
@@ -41,6 +42,7 @@ from app.routers.synastry import router as synastry_router
 from app.routers.theme import router as theme_router, public_router as theme_public_router
 from app.routers.glyphs import router as glyphs_router
 from app.routers.transits import router as transits_router
+from app.routers.combin_transits import router as combin_transits_router
 from app.routers.chart_data import router as chart_data_router
 from app.routers.auth import router as auth_router
 from app.routers.locations import router as locations_router
@@ -142,7 +144,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Astronex API",
     description="Ephemeris and astrological calculations using Swiss Ephemeris 2025",
-    version="1.3.1",
+    version=APP_VERSION,
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -168,7 +170,7 @@ home_dir = Path.home().joinpath('.astronex')
 home_dir.mkdir(parents=True, exist_ok=True)
 app.home_dir = str(home_dir)
 app.config_file = 'cfg.ini'
-app.version = '1.3.1'
+app.version = APP_VERSION
 
 turnstile_secret = app_config.get_env_setting("TURNSTILE_SECRET_KEY")
 if _is_placeholder_secret(turnstile_secret):
@@ -207,6 +209,7 @@ app.include_router(horoscope_router)
 app.include_router(nodes_router)
 app.include_router(synastry_router)
 app.include_router(transits_router)
+app.include_router(combin_transits_router)
 app.include_router(chart_data_router)
 app.include_router(auth_router)
 app.include_router(locations_router)
@@ -226,7 +229,7 @@ app.include_router(interpretations_router)
 def read_root():
     return {
         "name": "Astro-Magister API",
-        "version": "1.3.1",
+        "version": APP_VERSION,
         "description": "Ephemeris and astrological calculations"}
 
 @app.get("/health", tags=["system"])
@@ -271,6 +274,7 @@ def health_check(request: Request):
     response = {
         "status": "ok" if not warnings else "degraded",
         "timestamp": datetime.datetime.now().isoformat(),
+        "version": APP_VERSION,
     }
     if font_ok:
         response["font_accessible"] = True

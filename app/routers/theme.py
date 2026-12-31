@@ -7,6 +7,7 @@ All endpoints are admin-only via require_admin_user.
 """
 
 import json
+import logging
 import os
 from datetime import datetime, timezone
 
@@ -17,6 +18,7 @@ from app.db.models.settings import AppSetting
 from app.db.session import get_session
 from app.routers.auth import require_admin_user
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth/admin", tags=["theme"])
 public_router = APIRouter(prefix="/theme", tags=["theme-public"])
 
@@ -268,9 +270,10 @@ def update_theme_settings(payload: ThemeSettingsIn, user=Depends(require_admin_u
         raise
     except Exception as e:
         session.rollback()
+        logger.exception("Theme-Einstellungen konnten nicht gespeichert werden")
         raise HTTPException(
             status_code=500,
-            detail=f"Theme-Einstellungen konnten nicht gespeichert werden: {e}",
+            detail="Theme-Einstellungen konnten nicht gespeichert werden.",
         )
     finally:
         session.close()
@@ -346,9 +349,10 @@ def restore_theme_settings(user=Depends(require_admin_user)):
         raise
     except Exception as e:
         session.rollback()
+        logger.exception("Theme konnte nicht wiederhergestellt werden")
         raise HTTPException(
             status_code=500,
-            detail=f"Theme konnte nicht wiederhergestellt werden: {e}",
+            detail="Theme konnte nicht wiederhergestellt werden.",
         )
     finally:
         session.close()

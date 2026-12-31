@@ -307,7 +307,8 @@ curl -X POST http://localhost:8000/transits \
 
 **GET /ephepath** — Not available: no `/ephepath` route is registered in the backend API (`app/routers/` contains no such endpoint).
 
-**GET /health**
+**GET /health** — answers `status`, `timestamp` and `version` (the `APP_VERSION` from
+`app/version.py`, currently `"1.4"`):
 
 ```bash
 curl http://localhost:8000/health
@@ -386,9 +387,12 @@ Swiss Ephemeris documentation: https://github.com/aloistr/swisseph/blob/master/r
 - **FastAPI REST API** — routers in `app/routers/` for date/time conversion, planet positions, houses, ascendant, fixed stars, nodes, synastry, transits, interpretations, auth, locations, timezone, persons, wiki, theme, glyphs, and more (FastAPI 0.165.0, Pydantic 2.14.4, pydantic-core 2.50.5, starlette 1.10.0).
 - **React/Vite web frontend** — `app/frontend/` SPA (React 18 + Vite 7, Node 24) with Playwright end-to-end tests.
 - **PostgreSQL + Valkey** — SQLAlchemy models with Alembic migrations, seeded via `scripts/docker_init_postgres.sh`.
-- **Authentication & roles** — JWT auth via `fastapi-users`, bcrypt password hashing, admin/power-user roles.
+- **Authentication & roles** — JWT auth via `fastapi-users`, Argon2id password hashing via `pwdlib` (legacy bcrypt and PBKDF2 hashes are upgraded automatically on the next successful login), admin/power-user roles.
 - **AI-assisted interpretations** — pluggable chat providers: Mistral (`app/services/providers/`) and Perplexity (`app/services/perplexity.py`), with a response cache (in-process by default, Valkey via `PERPLEXITY_CACHE_BACKEND=redis`).
 - **Chat thread with Composer** — rounds are derived from `role` + `position`; every round streams live into the thread, the Composer is the card footer outside the scroll area, follow-up questions (Folgefragen) keep the history, and each round gets exactly one screen-reader announcement.
+- **Combin transits page** — for two persons, the Combin moment/place are computed from both birth data (if a birth time is missing, 12:00 is used and shown); the transit date can be shifted in time to follow the transits at that Combin.
+- **Aspect covers in the wiki CMS** — wiki covers can also show an aspect between two planets (`asp:<planet>:<aspect>:<planet>`), with a live preview in the CMS.
+- **Home page tabs** — the start page separates evaluations and contributions into tabs for signed-in users.
 - **Built-in wiki** — categorized wiki entries with a dedicated `wiki-builder` container (Astro 7).
 - **Fixed star support** — optional `sefstars.txt` download enables fixed star calculations.
 - **Let's Encrypt HTTPS** — automated certificate issuance and renewal for the nginx reverse proxy.

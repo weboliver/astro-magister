@@ -151,6 +151,23 @@ export default function AdminEntriesTab({ entryEditRequest }){
   }
 
   function glyphNameForKey(key){
+    // Aspekt-Schlüssel (`asp:<planet>:<aspektwort>:<planet>` bzw. einzeln
+    // `asp:<aspektwort>`): der Name entsteht aus den Server-Namen der
+    // Aspektlisten — nie der Rohschlüssel (D-11).
+    // Fehlen Optionen oder ein Segment, bleibt der bisherige Leer-Fallback.
+    if (typeof key === 'string' && key.startsWith('asp:')){
+      const parts = key.split(':')
+      if (parts.length === 2){
+        const aspectOnly = presetByKey(coverOptions?.aspects, parts[1])
+        return aspectOnly ? aspectOnly.name : ''
+      }
+      if (parts.length !== 4) return ''
+      const planetA = presetByKey(coverOptions?.aspect_planets, parts[1])
+      const aspect = presetByKey(coverOptions?.aspects, parts[2])
+      const planetB = presetByKey(coverOptions?.aspect_planets, parts[3])
+      if (!planetA || !aspect || !planetB) return ''
+      return `${planetA.name} ${aspect.name} ${planetB.name}`
+    }
     const preset = presetByKey(coverOptions?.glyphs, key)
     return preset ? preset.name : ''
   }
@@ -790,7 +807,7 @@ export default function AdminEntriesTab({ entryEditRequest }){
                   section?.section_name || 'Bereich unbekannt',
                   category?.category_name || 'Kategorie unbekannt',
                   'Nr. ' + (entry.entry_number ?? 0),
-                  entry.cover_glyph ? 'Bild: ' + (glyphNameForKey(entry.cover_glyph) || entry.cover_glyph) : 'kein Bild',
+                  entry.cover_glyph ? 'Bild: ' + (glyphNameForKey(entry.cover_glyph) || '–') : 'kein Bild',
                 ].join(' · ')
                 return (
                   <li

@@ -144,6 +144,9 @@ export default function Mondknoten() {
     setResp(null)
     setImageError('')
     thread.reset()
+    // 68.1 D-04: Titel aus derselben Payload-Momentaufnahme wie der Stream-Request; `null` ist
+    // das eigene Profil (D-02).
+    thread.setTitleSource({ contextType: 'nodes', personAId: currentPayload.person_id })
     // Der Stream gehört zum Kontext dieses Klicks: nach einem Personenwechsel, Logout oder
     // dem Laden einer anderen Auswertung sind seine Rückrufe wirkungslos.
     const session = thread.bind()
@@ -172,6 +175,7 @@ export default function Mondknoten() {
       onMeta: (metaData) => {
         if (session.isLive()) setResp({ ok: true, status: 200, data: metaData })
       },
+      onStatus: () => session.markThinking(),
       onSummaryDelta: (content) => {
         session.appendDelta(content)
       },
@@ -218,7 +222,7 @@ export default function Mondknoten() {
     currentFollowup, maxFollowupsReached,
     submitFollowup, startStream, chartCacheRef, imageUrlRef,
     displayChartBlob, fetchGraphic, setChartImage, setImageError,
-    thread.reset, thread.bind,
+    thread.reset, thread.setTitleSource, thread.bind,
   ])
 
   return (

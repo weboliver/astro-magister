@@ -13,14 +13,14 @@ import app.config as app_config
 from app.schemas.age_points import *
 from app.services.ephemeris import julday, houses, calc
 from app.services.astro_env import Chart
-from pytz import timezone as pytz_timezone
+from app.services.tz_conversion import utc_julday_components
 from app.routers.transits import TransitRequest, DateObject, Location, transits
 from app.services import prompts
 from app.services.providers import get_chat_provider
 from app.services.perplexity import append_additional_question
 from app.services import auth as auth_service
 from app.routers.auth import _get_user_from_request, require_authenticated_user
-from app.routers._sse_utils import stream_error_event
+from app.routers._sse_utils import STREAM_ERROR_DETAIL, _save_stream_result_sync, iter_with_thinking_status, missing_chart_data_event, stream_error_event
 from app.services.auth_security import build_ai_rate_limit_error_detail, check_ai_rate_limit, get_client_ip, log_auth_event
 from app.db.session import get_session
 from app.services import interpretation_store as _istore
@@ -182,31 +182,26 @@ def _build_plan_from_planets(planets_list):
     return plan
 
 
-def _compute_decimal_hour(request: AgePointsRequest) -> float:
-    """Compute decimal hour from request, converting to UTC if timezone is provided.
+def _compute_utc_components(request: AgePointsRequest) -> tuple[int, int, int, float]:
+    """UTC-Datum und UTC-Dezimalstunde als Paar (WR-07); unbekannte Zone -> lokal (D-07).
 
     Args:
         request: The AgePointsRequest with year, month, day, hour, minute, second, timezone.
 
     Returns:
-        The decimal hour as a float (0-24).
+        Tuple ``(utc_year, utc_month, utc_day, decimal_hour)``.
     """
-    decimal_hour = request.hour + request.minute / 60.0 + request.second / 3600.0
-    if getattr(request, 'timezone', None):
-        try:
-            local_dt = pytz_timezone(request.timezone).localize(
-                datetime(
-                    request.year, request.month, request.day,
-                    request.hour, request.minute, request.second
-                ), is_dst=True
-            )
-            ut = local_dt.astimezone(pytz_timezone('UTC'))
-            decimal_hour = ut.hour + ut.minute / 60.0 + ut.second / 3600.0
-        except Exception as e:
-            logger.warning(f"Failed to parse timezone: {e}")
-    else:
-        print("No timezone provided, using given hour as UT")
-    return decimal_hour
+    utc_year, utc_month, utc_day, decimal_hour = utc_julday_components(
+        request.year, request.month, request.day,
+        request.hour, request.minute, request.second,
+        getattr(request, 'timezone', None),
+    )
+    return utc_year, utc_month, utc_day, decimal_hour
+
+
+def _compute_decimal_hour(request: AgePointsRequest) -> float:
+    """Compute decimal hour from request (Rueckwaerts-kompatibler Wrapper)."""
+    return _compute_utc_components(request)[3]
 
 
 def _compute_age_points_planets(jd: float):
@@ -256,7 +251,8 @@ def _compute_age_points_planets(jd: float):
             except Exception:
                 pass
         if s < 0:
-            raise HTTPException(status_code=500, detail=f"Fehler beim Berechnen von Planet {idx}: {err}")
+            logger.error("Berechnung eines Planeten fehlgeschlagen (Index %s): %s", idx, err)
+            raise HTTPException(status_code=500, detail="Ein Planet konnte nicht berechnet werden.")
         result.append(lon_val)
     return result
 
@@ -270,8 +266,8 @@ def _prepare_age_points_chart(request: AgePointsRequest) -> Chart:
     Returns:
         A Chart object populated with planets and houses.
     """
-    decimal_hour = _compute_decimal_hour(request)
-    jd = julday(request.year, request.month, request.day, decimal_hour)
+    ut_year, ut_month, ut_day, _decimal_hour = _compute_utc_components(request)
+    jd = julday(ut_year, ut_month, ut_day, _decimal_hour)
     pls = _compute_age_points_planets(jd)
     if not pls or len(pls) < 13:
         raise HTTPException(status_code=500, detail="Fehler beim Berechnen der Planeten")
@@ -334,7 +330,8 @@ def _calculate_age_points_for_request(request: AgePointsRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Fehler beim Berechnen der Alterspunkte: {e}")
+        logger.exception("Alterspunkte konnten nicht berechnet werden")
+        raise HTTPException(status_code=500, detail="Die Alterspunkte konnten nicht berechnet werden.")
 
 
 def _filter_age_points(age_points, target_year: Optional[int], target_month: Optional[int], target_day: Optional[int]):
@@ -573,7 +570,7 @@ def get_age_points(req: AgePointsRequest, http_request: Request):
             raise
         except Exception as exc:
             logger.exception("Error getting AI summary for /age-points")
-            raise HTTPException(status_code=502, detail=f"Fehler beim Abrufen der KI-Antwort: {exc}")
+            raise HTTPException(status_code=502, detail="Die KI-Antwort konnte nicht abgerufen werden.")
     return result
 
 
@@ -591,8 +588,9 @@ async def get_age_points_stream(req: AgePointsRequest, http_request: Request):
     cached_summary = None
     provider = None
     summary_prompt = ""
+    user = None
     try:
-        result = _build_age_points_response(req, http_request)
+        result = await asyncio.to_thread(_build_age_points_response, req, http_request)
         response_data = result.model_dump()
         summary_data = response_data.pop("summary")
         if summary_data:
@@ -605,7 +603,7 @@ async def get_age_points_stream(req: AgePointsRequest, http_request: Request):
             provider = get_chat_provider(role_type=role_name)
             cached_summary = provider.get_cached(summary_prompt, AGE_POINTS_SYSTEM_PROMPT)
             if cached_summary is None:
-                rate_limit = check_ai_rate_limit(http_request, user_id=user['id'] if user else None, feature='age-points')
+                rate_limit = await asyncio.to_thread(check_ai_rate_limit, http_request, user_id=user['id'] if user else None, feature='age-points')
                 if not rate_limit.allowed:
                     log_auth_event(
                         event_type='ai_rate_limited',
@@ -625,99 +623,109 @@ async def get_age_points_stream(req: AgePointsRequest, http_request: Request):
         raise
     except Exception as exc:
         logger.exception("Error preparing /age-points/stream")
-        raise HTTPException(status_code=400, detail=f"Fehler beim Berechnen der Alterspunkte: {exc}")
+        raise HTTPException(status_code=400, detail="Die Alterspunkte konnten nicht berechnet werden.")
 
     async def event_stream():
         summary_parts = []
 
         yield _sse_event("meta", response_data)
 
-        if cached_summary is not None:
+        if not summary_prompt:
+            yield missing_chart_data_event("age_points")
+            return
+
+        if cached_summary is not None and cached_summary.strip():
             yield _sse_event("done", {"summary": cached_summary})
             if summary_prompt and user:
                 try:
-                    db = get_session()
-                    try:
-                        _interp_id = _istore.save_or_append_stream_result(
-                            db,
-                            user_id=user['id'],
-                            interpretation_id=getattr(req, 'interpretation_id', None),
-                            user_question=getattr(req, 'additional_question', None) or "",
-                            query_content=summary_prompt or "",
-                            assistant_content=cached_summary,
-                            user_persons_id=getattr(req, 'person_id', None),
-                            context_type="age_points",
-                            model=provider.model_name,
-                            interp_year=getattr(req, 'target_year', None),
-                            interp_month=getattr(req, 'target_month', None),
-                            interp_day=getattr(req, 'target_day', None),
-                            interp_hour=None,
-                            interp_minute=None,
-                            location_latitude=getattr(req, 'latitude', None),
-                            location_longitude=getattr(req, 'longitude', None),
-                        )
-                        yield _sse_event("saved", {"interpretation_id": _interp_id})
-                    finally:
-                        db.close()
+                    _interp_id = await asyncio.to_thread(
+                        _save_stream_result_sync,
+                        _istore,
+                        get_session,
+                        user_id=user['id'],
+                        interpretation_id=getattr(req, 'interpretation_id', None),
+                        user_question=getattr(req, 'additional_question', None) or "",
+                        query_content=summary_prompt or "",
+                        assistant_content=cached_summary,
+                        user_persons_id=getattr(req, 'person_id', None),
+                        context_type="age_points",
+                        model=provider.model_name,
+                        interp_year=getattr(req, 'target_year', None),
+                        interp_month=getattr(req, 'target_month', None),
+                        interp_day=getattr(req, 'target_day', None),
+                        interp_hour=None,
+                        interp_minute=None,
+                        location_latitude=getattr(req, 'latitude', None),
+                        location_longitude=getattr(req, 'longitude', None),
+                    )
+                    yield _sse_event("saved", {"interpretation_id": _interp_id})
                 except Exception:
                     logger.exception("Failed to save cached interpretation for age-points")
             return
 
         try:
-            if summary_prompt:
-                async for chunk in provider.stream_completion(
+            async for kind, chunk in iter_with_thinking_status(
+                provider,
+                provider.stream_completion(
                     summary=summary_prompt,
                     system_prompt=AGE_POINTS_SYSTEM_PROMPT,
-                ):
-                    summary_parts.append(chunk)
-                    yield _sse_event("summary_delta", {"content": chunk})
+                ),
+            ):
+                if kind == "status":
+                    yield _sse_event("status", {"phase": "thinking"})
+                    continue
+                summary_parts.append(chunk)
+                yield _sse_event("summary_delta", {"content": chunk})
 
-            if summary_prompt and not summary_parts:
-                try:
-                    text = await asyncio.to_thread(
-                        provider.chat_completion,
-                        summary_prompt,
-                        AGE_POINTS_SYSTEM_PROMPT,
-                    )
-                    summary_parts = [text]
-                except Exception:
-                    logger.exception("Synchronous fallback to chat_completion failed for age-points")
+            if not summary_parts:
+                logger.debug("No streamed chunks received, invoking synchronous fallback for age-points")
+                # Fehler des einmaligen Fallbacks laufen in den äußeren `except` und
+                # erreichen den Browser als bewusst formulierter Provider-Text bzw.
+                # STREAM_ERROR_DETAIL — nicht als stiller leerer Stream.
+                text = await asyncio.to_thread(
+                    provider.chat_completion,
+                    summary_prompt,
+                    AGE_POINTS_SYSTEM_PROMPT,
+                )
+                summary_parts = [text]
 
             full_summary = "".join(summary_parts)
-            if summary_prompt and full_summary:
-                try:
-                    provider.cache_result(summary_prompt, AGE_POINTS_SYSTEM_PROMPT, full_summary)
-                except Exception:
-                    logger.exception("Failed to set cache for age-points")
+            if not full_summary.strip():
+                yield _sse_event("error", {"detail": STREAM_ERROR_DETAIL})
+                return
+            try:
+                provider.cache_result(summary_prompt, AGE_POINTS_SYSTEM_PROMPT, full_summary)
+            except Exception:
+                logger.exception("Failed to set cache for age-points")
 
             yield _sse_event("done", {"summary": full_summary})
             logger.info("AGE-POINTS SAVE CHECK: summary_prompt=%s full_summary_len=%d user=%s",
                         bool(summary_prompt), len(full_summary), user)
             if summary_prompt and full_summary and user:
                 try:
-                    db = get_session()
-                    try:
-                        _interp_id = _istore.save_or_append_stream_result(
-                            db,
-                            user_id=user['id'],
-                            interpretation_id=getattr(req, 'interpretation_id', None),
-                            user_question=getattr(req, 'additional_question', None) or "",
-                            query_content=summary_prompt or "",
-                            assistant_content=full_summary,
-                            user_persons_id=getattr(req, 'person_id', None),
-                            context_type="age_points",
-                            model=provider.model_name,
-                            interp_year=getattr(req, 'target_year', None),
-                            interp_month=getattr(req, 'target_month', None),
-                            interp_day=getattr(req, 'target_day', None),
-                            interp_hour=None,
-                            interp_minute=None,
-                            location_latitude=getattr(req, 'latitude', None),
-                            location_longitude=getattr(req, 'longitude', None),
-                        )
-                        yield _sse_event("saved", {"interpretation_id": _interp_id})
-                    finally:
-                        db.close()
+                    _interp_id = await asyncio.to_thread(
+                        _save_stream_result_sync,
+                        _istore,
+                        get_session,
+                        user_id=user['id'],
+                        interpretation_id=getattr(req, 'interpretation_id', None),
+                        user_question=getattr(req, 'additional_question', None) or "",
+                        query_content=summary_prompt or "",
+                        assistant_content=full_summary,
+                        user_persons_id=getattr(req, 'person_id', None),
+                        context_type="age_points",
+                        model=provider.model_name,
+                        thinking_blocks=getattr(provider, "collected_thinking_blocks", []),
+                        thinking_reasoning_effort=getattr(provider, "reasoning_effort", None),
+                        interp_year=getattr(req, 'target_year', None),
+                        interp_month=getattr(req, 'target_month', None),
+                        interp_day=getattr(req, 'target_day', None),
+                        interp_hour=None,
+                        interp_minute=None,
+                        location_latitude=getattr(req, 'latitude', None),
+                        location_longitude=getattr(req, 'longitude', None),
+                    )
+                    yield _sse_event("saved", {"interpretation_id": _interp_id})
                 except Exception:
                     logger.exception("Failed to save interpretation after age-points stream")
         except Exception as exc:

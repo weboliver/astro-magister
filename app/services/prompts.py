@@ -12,7 +12,7 @@ from __future__ import annotations
 
 STUFEN: tuple[str, ...] = ("Laie", "Fortgeschritten", "Experte")
 
-#: Neun Prompt-Arten: die acht Auswertungen aus D-01 plus ``planets``.
+#: Zehn Prompt-Arten: die neun Auswertungen (inkl. ``planets``) plus der CMS-Schlüssel ``entry``.
 #: ``planets`` ist eigenständig (kein Alias auf ``horoskop``) — der Router
 #: ``app/routers/positions.py`` baut einen planeten-only-Datenprompt.
 PROMPT_KEYS: tuple[str, ...] = (
@@ -23,11 +23,12 @@ PROMPT_KEYS: tuple[str, ...] = (
     "age_points",
     "mondknoten",
     "synastrie",
+    "combin_transite",
     "entry",
     "planets",
 )
 
-#: Die acht Auswertungsarten ohne den CMS-Redaktionsschlüssel ``entry``.
+#: Die neun Auswertungsarten ohne den CMS-Redaktionsschlüssel ``entry``.
 #: Alle Stufen-, Regel-, Gliederungs- und Lint-Prüfungen laufen hierüber;
 #: ``entry`` ist laut Review-Korrektur 2026-11-04 stufenunabhängig.
 AUSWERTUNG_KEYS: tuple[str, ...] = tuple(k for k in PROMPT_KEYS if k != "entry")
@@ -79,6 +80,43 @@ STUFEN_REGELN: dict[str, str] = {
 }
 
 
+#: Stufen-Stimme der Combin-Transit-Deutung: dieselben Stufenregeln wie
+#: :data:`STUFEN_REGELN`, aber durchgehend ihr-Anrede für das Paar (D-05). Die
+#: du-Regel steht hier nicht, auch nicht als Verbot (der Lint prüft das Wort).
+_COMBIN_STUFEN_REGELN: dict[str, str] = {
+    "Laie": (
+        "Stimme: Schreib so, dass der Text ohne Vorwissen verständlich ist.\n"
+        "Sprich das Paar durchgehend mit ihr und euch an und verwende kurze Sätze.\n"
+        "Verwende keine Gradzahlen und keine Orbis-Angaben.\n"
+        "Verwende kein AC/MC/IC/DC-Vokabular.\n"
+        "Zähle keine Häuserspitzen auf.\n"
+        "Die übergebenen Daten enthalten technische Angaben (Gradzahlen, Kürzel wie AC oder MC, "
+        "Häuserspitzen) — übernimm diese Angaben nicht in den Text, sondern beschreibe den "
+        "Lebensbereich in Alltagssprache.\n"
+    ),
+    "Fortgeschritten": (
+        "Stimme: Sprich das Paar durchgehend mit ihr und euch an.\n"
+        "Erkläre jeden Fachbegriff beim ersten Auftreten in Klammern im Fließtext.\n"
+        "Verwende keine Gradzahlen und keine Orbis-Angaben.\n"
+    ),
+    "Experte": (
+        "Stimme: Schreib in der Huber-Terminologie ohne Erklärung der Fachbegriffe.\n"
+        "Du bist die einzige Stufe, die Gradzahlen und Orbis nennen darf; "
+        "nutze sie, wo sie das Bild schärfen.\n"
+        "Sprich das Paar durchgehend mit ihr und euch an.\n"
+    ),
+}
+
+
+#: Zusatzverbote für die Combin-Transit-Deutung (D-07): Datum/Uhrzeit/Ort des
+#: Combins sind reine Rechenwerte, und die Deutung kündigt keine feststehenden
+#: Ereignisse an.
+_COMBIN_VERBOT: str = (
+    "Triff keine Aussagen über Datum, Uhrzeit oder Ort des Combins; das sind reine Rechenwerte.\n"
+    "Beschreibe Tendenzen und Möglichkeiten, keine feststehenden Ereignisse.\n"
+)
+
+
 #: Fachlicher Einstieg je Art — beantwortet „worum geht es hier überhaupt?“.
 _ART_EINSTIEG: dict[str, str] = {
     "horoskop": (
@@ -104,6 +142,11 @@ _ART_EINSTIEG: dict[str, str] = {
     "synastrie": (
         "Du deutest ein Partnerhoroskop: die Beziehungsdynamik zwischen zwei Menschen, "
         "ihre Anziehung und ihre Reibungspunkte."
+    ),
+    "combin_transite": (
+        "Du deutest Transite zum Combin eines Paares: Das Combin ist das gemeinsame "
+        "Horoskop zweier Menschen, die Transite zeigen, was in ihrer Beziehung gerade "
+        "in Bewegung kommt."
     ),
     "planets": (
         "Du deutest die Planeten eines Horoskops: die Grundkräfte, die in dieser Person wirken."
@@ -250,6 +293,27 @@ _ART_AUFTRAG: dict[str, dict[str, str]] = {
             "wo sie das Bild schärfen."
         ),
     },
+    "combin_transite": {
+        "Laie": (
+            "Gliedere den Text in vier ##-Abschnitte mit je 80–120 Wörtern.\n"
+            'Nutze dafür die Abschnitte "Was euch gerade bewegt", "Wo es leicht geht", '
+            '"Wo es reibt" und "Was euch jetzt hilft".\n'
+            "Schreibe kurze Sätze in der ihr-Form und erkläre die Beziehungsdynamik "
+            "in Alltagssprache."
+        ),
+        "Fortgeschritten": (
+            "Gliedere den Text in ##-Abschnitte mit je 120–180 Wörtern und nutze ### für Unterpunkte.\n"
+            "Erkläre jeden Fachbegriff beim ersten Auftreten in Klammern im Fließtext.\n"
+            "Deute die Beziehungsdynamik der Combin-Transite, ohne Gradzahlen "
+            "und ohne Orbis-Werte."
+        ),
+        "Experte": (
+            "Gliedere den Text in ##-Abschnitte mit je 200–300 Wörtern und nutze ### für Unterpunkte.\n"
+            "Schreib in der Huber-Terminologie ohne Erklärung der Fachbegriffe.\n"
+            "Deute die Beziehungsdynamik der Combin-Transite mit Gradzahlen und Orbis, "
+            "wo sie das Bild schärfen."
+        ),
+    },
     "planets": {
         "Laie": (
             "Gliedere den Text in 3 bis 5 Lebensbereiche als ##-Abschnitte mit je 80–120 Wörtern.\n"
@@ -310,25 +374,58 @@ def _check(art: str | None, stufe: str) -> None:
         raise ValueError(f"Unbekannte Stufe: {stufe!r}")
 
 
-def rules_block(stufe: str) -> str:
-    """Gemeinsame Regeln plus Stufen-Stimme.
+def rules_block(stufe: str, art: str | None = None) -> str:
+    """Gemeinsame Regeln plus Stufen-Stimme, optional artspezifisch.
 
     Enthält bewusst **keine** Art-Struktur: dieser Block ist auch die führende
     System-Nachricht des Folgefrage-Pfads und darf dort keine zweite
     Vollauswertung anfordern.
 
+    Für ``art="combin_transite"`` gilt die eigene Paar-Stimme mit ihr-Anrede
+    plus das Combin-Verbot (D-05, D-07). Jeder andere Wert oder ``None`` liefert
+    bytegleich den Bestandsblock aus :data:`REGELN` und :data:`STUFEN_REGELN`.
+
     Args:
+        stufe: Stufenname (``Laie``, ``Fortgeschritten``, ``Experte``).
+        art: Optionaler Prompt-Schlüssel aus :data:`PROMPT_KEYS`.
+
+    Returns:
+        Regelblock als Text, durch eine Leerzeile getrennt.
+
+    Raises:
+        ValueError: Bei unbekannter Art oder Stufe.
+    """
+    _check(art, stufe)
+    if art == "combin_transite":
+        return f"{REGELN}\n\n{_COMBIN_STUFEN_REGELN[stufe]}{_COMBIN_VERBOT}"
+    return f"{REGELN}\n\n{STUFEN_REGELN[stufe]}"
+
+
+#: Gespeicherter ``context_type`` → Prompt-Schlüssel der Art (D-07). Der Speicherwert
+#: ``combin_transits`` ist bewusst anders geschrieben als der Schlüssel ``combin_transite``.
+_FOLLOWUP_ART: dict[str, str] = {
+    "combin_transits": "combin_transite",
+}
+
+
+def followup_rules_block(context_type: str | None, stufe: str) -> str:
+    """Regelblock der führenden System-Nachricht einer Zusatzfrage (D-05, D-07).
+
+    Für eine ``combin_transits``-Sitzung liefert die Funktion den Regelblock der
+    Art ``combin_transite`` mit ihr-Anrede sowie Datums- und Prognoseverbot. Der
+    gespeicherte ``context_type`` ``combin_transits`` und der Prompt-Schlüssel
+    ``combin_transite`` sind verschieden geschrieben; die Abbildung steht in
+    :data:`_FOLLOWUP_ART`. Alle anderen Arten und ``None`` erhalten bytegleich
+    :func:`rules_block` ohne Art.
+
+    Args:
+        context_type: Gespeicherter ``context_type`` der Sitzung (oder ``None``).
         stufe: Stufenname (``Laie``, ``Fortgeschritten``, ``Experte``).
 
     Returns:
-        Regelblock als Text, Regeln und Stufen-Stimme durch eine Leerzeile
-        getrennt.
-
-    Raises:
-        ValueError: Bei unbekannter Stufe.
+        Regelblock als Text.
     """
-    _check(None, stufe)
-    return f"{REGELN}\n\n{STUFEN_REGELN[stufe]}"
+    return rules_block(stufe, _FOLLOWUP_ART.get(context_type))
 
 
 def system_prompt(art: str, stufe: str) -> str:
@@ -355,7 +452,7 @@ def system_prompt(art: str, stufe: str) -> str:
     return (
         f"{_ART_EINSTIEG[art]}\n\n"
         f"{_ART_AUFTRAG[art][stufe]}\n\n"
-        f"{rules_block(stufe)}"
+        f"{rules_block(stufe, art)}"
     )
 
 

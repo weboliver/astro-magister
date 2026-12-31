@@ -3,14 +3,14 @@ from fastapi.responses import StreamingResponse
 import asyncio
 import json
 import logging
-from app.routers._sse_utils import missing_chart_data_event, stream_error_event
+from app.routers._sse_utils import STREAM_ERROR_DETAIL, _save_stream_result_sync, iter_with_thinking_status, missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 
 from app.services.ephemeris import julday, revjul, calc_ut, calc_ut_with_speed, houses
 from app import config as app_config
 from app.schemas.datetime_models import SolarReturnRequest, SolarReturnResponse
-from app.services.astro_env import Chart, NeXDate, ensure_orbs, planames
-from pytz import timezone as pytz_timezone
+from app.services.astro_env import Chart, ensure_orbs, planames
+from app.services.tz_conversion import utc_julday_components
 from app.services.planet_names import get_planet_name
 from app.static.zodiac_names import get_zodiac_name
 try:
@@ -96,48 +96,40 @@ def _build_solar_return_response(request: SolarReturnRequest) -> SolarReturnResp
 
     # Determine birth time in UT hours. Prefer explicit IANA `timezone`,
     # otherwise fall back to lat/lon -> timezone via timezonefinder when available.
-    birth_hour = request.birth_hour + request.birth_minute / 60.0 + request.birth_second / 3600.0
-    if request.timezone:
-        try:
-            nx = NeXDate(None)
-            tz = nx.patch_timezone(request.timezone)
-            local_dt = pytz_timezone(request.timezone).localize(
-                __import__('datetime').datetime(
-                    request.birth_year, request.birth_month, request.birth_day,
-                    request.birth_hour, request.birth_minute, request.birth_second
-                ), is_dst=True
-            )
-            ut = local_dt.astimezone(pytz_timezone('UTC'))
-            birth_hour = ut.hour + ut.minute / 60.0 + ut.second / 3600.0
-        except Exception as e:
-            logger.debug(f"Timezone parse failed, using UT: {e}")
-    elif TimezoneFinder and (request.latitude != 0.0 or request.longitude != 0.0):
+    # UTC-Datum und UTC-Stunde gehoeren zusammen (WR-07): Die Natalposition folgt
+    # dem UTC-Datum. Kippt das Datum ueber einen Jahreswechsel (1. Januar 00:30
+    # Berlin -> 31. Dezember 23:30 UTC), muss der Startwert der Return-Suche um
+    # denselben Jahresunterschied verschoben werden, damit er beim Geburtstag im
+    # Zieljahr (statt ein Jahr daneben) nahe liegt. Bei nicht umrechenbarer Zone
+    # bleiben die lokalen Komponenten unveraendert (D-07).
+    tz_name = request.timezone
+    if not tz_name and TimezoneFinder and (request.latitude != 0.0 or request.longitude != 0.0):
         try:
             tf = TimezoneFinder()
-            tzname = tf.timezone_at(lat=request.latitude, lng=request.longitude)
-            if tzname:
-                nx = NeXDate(None)
-                tz = nx.patch_timezone(tzname)
-                local_dt = pytz_timezone(tzname).localize(
-                    __import__('datetime').datetime(
-                        request.birth_year, request.birth_month, request.birth_day,
-                        request.birth_hour, request.birth_minute, request.birth_second
-                    ), is_dst=True
-                )
-                ut = local_dt.astimezone(pytz_timezone('UTC'))
-                birth_hour = ut.hour + ut.minute / 60.0 + ut.second / 3600.0
+            tz_name = tf.timezone_at(lat=request.latitude, lng=request.longitude)
         except Exception as e:
             logger.warning(f"Failed to parse birth timezone, using UT: {e}")
+            tz_name = None
+    birth_year_ut, birth_month_ut, birth_day_ut, birth_hour = utc_julday_components(
+        request.birth_year, request.birth_month, request.birth_day,
+        request.birth_hour, request.birth_minute, request.birth_second,
+        tz_name,
+    )
+    start_year_offset = birth_year_ut - request.birth_year
 
-    # 1. Sonnenstand zum Geburtszeitpunkt
+    # 1. Sonnenstand zum Geburtszeitpunkt (UTC-Datum)
     flags, natal_lon, natal_speed, error = calc_ut_with_speed(
-        julday(request.birth_year, request.birth_month, request.birth_day, birth_hour), 0, 4
+        julday(birth_year_ut, birth_month_ut, birth_day_ut, birth_hour), 0, 4
     )
     if error:
-        raise HTTPException(status_code=400, detail=f"Error computing natal Sun: {error}")
+        logger.error("Berechnung der Sonnenposition fehlgeschlagen: %s", error)
+        raise HTTPException(status_code=400, detail="Die Position der Sonne konnte nicht berechnet werden.")
 
-    # 2. Solar-Return-Zeitpunkt iterativ bestimmen
-    current_jd = julday(target_year, request.birth_month, request.birth_day, birth_hour)
+    # 2. Solar-Return-Zeitpunkt iterativ bestimmen; Startwert folgt der
+    # UTC-Verschiebung des Geburtsdatums (Jahresunterschied inklusive).
+    current_jd = julday(
+        target_year + start_year_offset, birth_month_ut, birth_day_ut, birth_hour
+    )
     iterations = 0
     last_lon = natal_lon
     last_diff = _normalize_diff(natal_lon, last_lon)
@@ -146,7 +138,8 @@ def _build_solar_return_response(request: SolarReturnRequest) -> SolarReturnResp
         iterations += 1
         flags, lon, speed_lon, calc_error = calc_ut_with_speed(current_jd, 0, 4)
         if calc_error:
-            raise HTTPException(status_code=400, detail=f"Error computing solar return: {calc_error}")
+            logger.error("Solar-Return-Berechnung fehlgeschlagen: %s", calc_error)
+            raise HTTPException(status_code=400, detail="Das Solar-Return konnte nicht berechnet werden.")
 
         last_lon = lon
         last_diff = _normalize_diff(natal_lon, lon)
@@ -433,7 +426,7 @@ async def get_solar_return_stream(payload: SolarReturnRequest, request: Request)
     provider = None
     summary_prompt = ""
     try:
-        result = _build_solar_return_response(payload)
+        result = await asyncio.to_thread(_build_solar_return_response, payload)
         response_data = result.model_dump()
         summary_data = response_data.pop("summary")
         if summary_data:
@@ -446,7 +439,7 @@ async def get_solar_return_stream(payload: SolarReturnRequest, request: Request)
             provider = get_chat_provider(role_type=role_name)
             cached_summary = provider.get_cached(summary_prompt, SOLAR_RETURN_SYSTEM_PROMPT)
             if cached_summary is None:
-                rate_limit = check_ai_rate_limit(request, user_id=user['id'] if user else None, feature='solar')
+                rate_limit = await asyncio.to_thread(check_ai_rate_limit, request, user_id=user['id'] if user else None, feature='solar')
                 if not rate_limit.allowed:
                     log_auth_event(
                         event_type='ai_rate_limited',
@@ -466,8 +459,11 @@ async def get_solar_return_stream(payload: SolarReturnRequest, request: Request)
         raise
     except Exception as exc:
         logger.exception("Error preparing /solar-return/stream")
-        raise HTTPException(status_code=400, detail=f"Error calculating solar return: {exc}")
+        raise HTTPException(status_code=400, detail="Das Solar-Return konnte nicht berechnet werden.")
 
+    # Gespeichert wird der Geburtstag im Zieljahr, nicht der UTC-Zeitpunkt des Returns:
+    # Der liegt am Jahreswechsel oft im Nachbarjahr (WR-09). Alle drei Werte gehoeren
+    # zusammen; `solarYear` im Frontend wertet den Monat aelterer Eintraege aus.
     async def event_stream():
         if not summary_prompt:
             yield _sse_event("meta", response_data)
@@ -478,57 +474,64 @@ async def get_solar_return_stream(payload: SolarReturnRequest, request: Request)
 
         yield _sse_event("meta", response_data)
 
-        if cached_summary is not None:
+        if cached_summary is not None and cached_summary.strip():
             yield _sse_event("done", {"summary": cached_summary})
             if summary_prompt and user:
                 try:
-                    db = get_session()
-                    try:
-                        _interp_id = _istore.save_or_append_stream_result(
-                            db,
-                            user_id=user['id'],
-                            interpretation_id=getattr(payload, 'interpretation_id', None),
-                            user_question=getattr(payload, 'additional_question', None) or "",
-                            query_content=summary_prompt or "",
-                            assistant_content=cached_summary,
-                            user_persons_id=getattr(payload, 'person_id', None),
-                            context_type="solar",
-                            model=provider.model_name,
-                            interp_year=result.return_year,
-                            interp_month=result.return_month,
-                            interp_day=result.return_day,
-                            interp_hour=None,
-                            interp_minute=None,
-                            location_latitude=getattr(payload, 'latitude', None),
-                            location_longitude=getattr(payload, 'longitude', None),
-                        )
-                        yield _sse_event("saved", {"interpretation_id": _interp_id})
-                    finally:
-                        db.close()
+                    _interp_id = await asyncio.to_thread(
+                        _save_stream_result_sync,
+                        _istore,
+                        get_session,
+                        user_id=user['id'],
+                        interpretation_id=getattr(payload, 'interpretation_id', None),
+                        user_question=getattr(payload, 'additional_question', None) or "",
+                        query_content=summary_prompt or "",
+                        assistant_content=cached_summary,
+                        user_persons_id=getattr(payload, 'person_id', None),
+                        context_type="solar",
+                        model=provider.model_name,
+                        interp_year=result.target_year,
+                        interp_month=payload.birth_month,
+                        interp_day=payload.birth_day,
+                        interp_hour=None,
+                        interp_minute=None,
+                        location_latitude=getattr(payload, 'latitude', None),
+                        location_longitude=getattr(payload, 'longitude', None),
+                    )
+                    yield _sse_event("saved", {"interpretation_id": _interp_id})
                 except Exception:
                     logger.exception("Failed to save cached interpretation for solar")
             return
 
         try:
-            async for chunk in provider.stream_completion(
-                summary=summary_prompt,
-                system_prompt=SOLAR_RETURN_SYSTEM_PROMPT,
+            async for kind, chunk in iter_with_thinking_status(
+                provider,
+                provider.stream_completion(
+                    summary=summary_prompt,
+                    system_prompt=SOLAR_RETURN_SYSTEM_PROMPT,
+                ),
             ):
+                if kind == "status":
+                    yield _sse_event("status", {"phase": "thinking"})
+                    continue
                 summary_parts.append(chunk)
                 yield _sse_event("summary_delta", {"content": chunk})
 
+            # Fehler des einmaligen Fallbacks laufen in den äußeren `except` und
+            # erreichen den Browser als bewusst formulierter Provider-Text bzw.
+            # STREAM_ERROR_DETAIL.
             if not summary_parts:
-                try:
-                    text = await asyncio.to_thread(
-                        provider.chat_completion,
-                        summary_prompt,
-                        SOLAR_RETURN_SYSTEM_PROMPT,
-                    )
-                    summary_parts = [text]
-                except Exception:
-                    logger.exception("Synchronous fallback to chat_completion failed for solar return")
+                text = await asyncio.to_thread(
+                    provider.chat_completion,
+                    summary_prompt,
+                    SOLAR_RETURN_SYSTEM_PROMPT,
+                )
+                summary_parts = [text]
 
             full_summary = "".join(summary_parts)
+            if not full_summary.strip():
+                yield _sse_event("error", {"detail": STREAM_ERROR_DETAIL})
+                return
             try:
                 provider.cache_result(summary_prompt, SOLAR_RETURN_SYSTEM_PROMPT, full_summary)
             except Exception:
@@ -536,29 +539,29 @@ async def get_solar_return_stream(payload: SolarReturnRequest, request: Request)
 
             yield _sse_event("done", {"summary": full_summary})
             try:
-                db = get_session()
-                try:
-                    _interp_id = _istore.save_or_append_stream_result(
-                        db,
-                        user_id=user['id'],
-                        interpretation_id=getattr(payload, 'interpretation_id', None),
-                        user_question=getattr(payload, 'additional_question', None) or "",
-                        query_content=summary_prompt or "",
-                        assistant_content=full_summary,
-                        user_persons_id=getattr(payload, 'person_id', None),
-                        context_type="solar",
-                        model=provider.model_name,
-                        interp_year=result.return_year,
-                        interp_month=result.return_month,
-                        interp_day=result.return_day,
-                        interp_hour=None,
-                        interp_minute=None,
-                        location_latitude=getattr(payload, 'latitude', None),
-                        location_longitude=getattr(payload, 'longitude', None),
-                    )
-                    yield _sse_event("saved", {"interpretation_id": _interp_id})
-                finally:
-                    db.close()
+                _interp_id = await asyncio.to_thread(
+                    _save_stream_result_sync,
+                    _istore,
+                    get_session,
+                    user_id=user['id'],
+                    interpretation_id=getattr(payload, 'interpretation_id', None),
+                    user_question=getattr(payload, 'additional_question', None) or "",
+                    query_content=summary_prompt or "",
+                    assistant_content=full_summary,
+                    user_persons_id=getattr(payload, 'person_id', None),
+                    context_type="solar",
+                    model=provider.model_name,
+                    thinking_blocks=getattr(provider, "collected_thinking_blocks", []),
+                    thinking_reasoning_effort=getattr(provider, "reasoning_effort", None),
+                    interp_year=result.target_year,
+                    interp_month=payload.birth_month,
+                    interp_day=payload.birth_day,
+                    interp_hour=None,
+                    interp_minute=None,
+                    location_latitude=getattr(payload, 'latitude', None),
+                    location_longitude=getattr(payload, 'longitude', None),
+                )
+                yield _sse_event("saved", {"interpretation_id": _interp_id})
             except Exception:
                 logger.exception("Failed to save interpretation after solar stream")
         except Exception as exc:
@@ -611,7 +614,7 @@ def get_solar_return_graphic(
     chart.region = ''
     chart.country = ''
     chart.first = 'Solar Return'
-    chart.last = str(base.return_year)
+    chart.last = str(base.target_year)
     hour_value = base.return_hour or 0.0
     hour_int = int(hour_value)
     minute = int((hour_value - hour_int) * 60)

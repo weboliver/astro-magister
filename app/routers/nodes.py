@@ -19,13 +19,13 @@ from app.routers.auth import _get_user_from_request, require_authenticated_user
 from app.services.auth_security import build_ai_rate_limit_error_detail, check_ai_rate_limit, get_client_ip, log_auth_event
 from app.services import auth as auth_service
 from app import config as app_config
-from pytz import timezone as pytz_timezone
+from app.services.tz_conversion import utc_julday_components
 from app.services.planet_positions import calculate_api_planet_entries
 from app.services.ephemeris import calc_ut as _calc_ut
 from app.services.astro_env import Chart, ensure_orbs
 from app.services.horoscope_graphics import build_chart_from_request, draw_chart_png
 
-from app.routers._sse_utils import missing_chart_data_event, stream_error_event
+from app.routers._sse_utils import STREAM_ERROR_DETAIL, _save_stream_result_sync, iter_with_thinking_status, missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["nodes"], dependencies=[Depends(require_authenticated_user)])
@@ -93,26 +93,20 @@ def _calculate_nodes_response(payload: DateTimeRequest) -> dict:
     except Exception as e:
         logger.debug(f"Swiss Ephemeris init failed: {e}")
 
-    decimal_hour = payload.hour + payload.minute / 60.0 + payload.second / 3600.0
-    if getattr(payload, 'timezone', None):
-        try:
-            local_dt = pytz_timezone(payload.timezone).localize(
-                __import__('datetime').datetime(
-                    payload.year, payload.month, payload.day,
-                    payload.hour, payload.minute, payload.second
-                ), is_dst=True
-            )
-            ut = local_dt.astimezone(pytz_timezone('UTC'))
-            decimal_hour = ut.hour + ut.minute / 60.0 + ut.second / 3600.0
-        except Exception:
-            pass
+    # UTC-Datum und UTC-Stunde als Paar (WR-07); unbekannte Zone -> lokal (D-07).
+    ut_year, ut_month, ut_day, decimal_hour = utc_julday_components(
+        payload.year, payload.month, payload.day,
+        payload.hour, payload.minute, payload.second,
+        getattr(payload, 'timezone', None),
+    )
 
-    jd = julday(payload.year, payload.month, payload.day, decimal_hour)
+    jd = julday(ut_year, ut_month, ut_day, decimal_hour)
     birth = f"{payload.year:04d}-{payload.month:02d}-{payload.day:02d}"
 
     flags, rahu_lon, error = calc_ut(jd, _NODE_EPHE_ID, 4)
     if error:
-        raise HTTPException(status_code=400, detail=f"Lunar node calculation error: {error}")
+        logger.error("Mondknoten-Berechnung fehlgeschlagen: %s", error)
+        raise HTTPException(status_code=400, detail="Die Mondknoten konnten nicht berechnet werden.")
 
     ketu_lon = (rahu_lon + 180.0) % 360.0
 
@@ -274,7 +268,7 @@ async def get_nodes_stream(payload: DateTimeRequest, request: Request):
     provider = None
     summary_prompt = ""
     try:
-        response_data = _calculate_nodes_response(payload)
+        response_data = await asyncio.to_thread(_calculate_nodes_response, payload)
         if response_data['summary_prompt']:
             user = _get_user_from_request(request)
             role_name = _resolve_role_name_for_nodes(request, payload)
@@ -290,7 +284,7 @@ async def get_nodes_stream(payload: DateTimeRequest, request: Request):
                 NODES_SYSTEM_PROMPT,
             )
             if cached_summary is None:
-                rate_limit = check_ai_rate_limit(request, user_id=user['id'] if user else None, feature='nodes')
+                rate_limit = await asyncio.to_thread(check_ai_rate_limit, request, user_id=user['id'] if user else None, feature='nodes')
                 if not rate_limit.allowed:
                     log_auth_event(
                         event_type='ai_rate_limited',
@@ -310,7 +304,7 @@ async def get_nodes_stream(payload: DateTimeRequest, request: Request):
         raise
     except Exception as e:
         logger.exception("Error preparing /nodes/stream")
-        raise HTTPException(status_code=400, detail=f"Error calculating lunar nodes: {str(e)}")
+        raise HTTPException(status_code=400, detail="Die Mondknoten konnten nicht berechnet werden.")
 
     async def event_stream():
         if not summary_prompt:
@@ -324,77 +318,19 @@ async def get_nodes_stream(payload: DateTimeRequest, request: Request):
 
         yield _sse_event("meta", meta_payload)
 
-        if cached_summary is not None:
+        if cached_summary is not None and cached_summary.strip():
             yield _sse_event("done", {"summary": cached_summary})
             if user:
                 try:
-                    db = get_session()
-                    try:
-                        _interp_id = _istore.save_or_append_stream_result(
-                            db,
-                            user_id=user['id'],
-                            interpretation_id=getattr(payload, 'interpretation_id', None),
-                            user_question=getattr(payload, 'additional_question', None) or "",
-                            query_content=summary_prompt or "",
-                            assistant_content=cached_summary,
-                            user_persons_id=getattr(payload, 'person_id', None),
-                            context_type="nodes",
-                            model=provider.model_name,
-                            interp_year=payload.year,
-                            interp_month=payload.month,
-                            interp_day=payload.day,
-                            interp_hour=getattr(payload, 'hour', None),
-                            interp_minute=getattr(payload, 'minute', None),
-                            location_latitude=getattr(payload, 'latitude', None),
-                            location_longitude=getattr(payload, 'longitude', None),
-                        )
-                        yield _sse_event("saved", {"interpretation_id": _interp_id})
-                    finally:
-                        db.close()
-                except Exception:
-                    logger.exception("Failed to save cached interpretation for nodes")
-            return
-
-        try:
-            async for chunk in provider.stream_completion(
-                summary=summary_prompt,
-                system_prompt=NODES_SYSTEM_PROMPT,
-            ):
-                summary_parts.append(chunk)
-                yield _sse_event("summary_delta", {"content": chunk})
-
-            if not summary_parts:
-                try:
-                    logger.debug("No streamed chunks received, invoking synchronous fallback for nodes")
-                    text = await asyncio.to_thread(
-                        provider.chat_completion,
-                        summary_prompt,
-                        NODES_SYSTEM_PROMPT,
-                    )
-                    summary_parts = [text]
-                    logger.debug("Fallback returned length=%d", len(text))
-                except Exception:
-                    logger.exception("Synchronous fallback to chat_completion failed for nodes")
-
-            full_summary = "".join(summary_parts)
-            logger.debug("Assembled full nodes summary, length=%d", len(full_summary))
-            try:
-                provider.cache_result(summary_prompt, NODES_SYSTEM_PROMPT, full_summary)
-                logger.debug("Wrote full nodes summary to cache")
-            except Exception:
-                logger.exception("Failed to set cache for nodes")
-
-            yield _sse_event("done", {"summary": full_summary})
-            try:
-                db = get_session()
-                try:
-                    _interp_id = _istore.save_or_append_stream_result(
-                        db,
+                    _interp_id = await asyncio.to_thread(
+                        _save_stream_result_sync,
+                        _istore,
+                        get_session,
                         user_id=user['id'],
                         interpretation_id=getattr(payload, 'interpretation_id', None),
                         user_question=getattr(payload, 'additional_question', None) or "",
                         query_content=summary_prompt or "",
-                        assistant_content=full_summary,
+                        assistant_content=cached_summary,
                         user_persons_id=getattr(payload, 'person_id', None),
                         context_type="nodes",
                         model=provider.model_name,
@@ -407,8 +343,73 @@ async def get_nodes_stream(payload: DateTimeRequest, request: Request):
                         location_longitude=getattr(payload, 'longitude', None),
                     )
                     yield _sse_event("saved", {"interpretation_id": _interp_id})
-                finally:
-                    db.close()
+                except Exception:
+                    logger.exception("Failed to save cached interpretation for nodes")
+            return
+
+        try:
+            async for kind, chunk in iter_with_thinking_status(
+                provider,
+                provider.stream_completion(
+                    summary=summary_prompt,
+                    system_prompt=NODES_SYSTEM_PROMPT,
+                ),
+            ):
+                if kind == "status":
+                    yield _sse_event("status", {"phase": "thinking"})
+                    continue
+                summary_parts.append(chunk)
+                yield _sse_event("summary_delta", {"content": chunk})
+
+            # Fehler des einmaligen Fallbacks laufen in den äußeren `except` und
+            # erreichen den Browser als bewusst formulierter Provider-Text bzw.
+            # STREAM_ERROR_DETAIL.
+            if not summary_parts:
+                logger.debug("No streamed chunks received, invoking synchronous fallback for nodes")
+                text = await asyncio.to_thread(
+                    provider.chat_completion,
+                    summary_prompt,
+                    NODES_SYSTEM_PROMPT,
+                )
+                summary_parts = [text]
+                logger.debug("Fallback returned length=%d", len(text))
+
+            full_summary = "".join(summary_parts)
+            if not full_summary.strip():
+                yield _sse_event("error", {"detail": STREAM_ERROR_DETAIL})
+                return
+            logger.debug("Assembled full nodes summary, length=%d", len(full_summary))
+            try:
+                provider.cache_result(summary_prompt, NODES_SYSTEM_PROMPT, full_summary)
+                logger.debug("Wrote full nodes summary to cache")
+            except Exception:
+                logger.exception("Failed to set cache for nodes")
+
+            yield _sse_event("done", {"summary": full_summary})
+            try:
+                _interp_id = await asyncio.to_thread(
+                    _save_stream_result_sync,
+                    _istore,
+                    get_session,
+                    user_id=user['id'],
+                    interpretation_id=getattr(payload, 'interpretation_id', None),
+                    user_question=getattr(payload, 'additional_question', None) or "",
+                    query_content=summary_prompt or "",
+                    assistant_content=full_summary,
+                    user_persons_id=getattr(payload, 'person_id', None),
+                    context_type="nodes",
+                    model=provider.model_name,
+                    thinking_blocks=getattr(provider, "collected_thinking_blocks", []),
+                    thinking_reasoning_effort=getattr(provider, "reasoning_effort", None),
+                    interp_year=payload.year,
+                    interp_month=payload.month,
+                    interp_day=payload.day,
+                    interp_hour=getattr(payload, 'hour', None),
+                    interp_minute=getattr(payload, 'minute', None),
+                    location_latitude=getattr(payload, 'latitude', None),
+                    location_longitude=getattr(payload, 'longitude', None),
+                )
+                yield _sse_event("saved", {"interpretation_id": _interp_id})
             except Exception:
                 logger.exception("Failed to save interpretation after nodes stream")
         except Exception as exc:
@@ -445,4 +446,5 @@ def get_nodes_graphic(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Error rendering nodes graphic: {exc}")
+        logger.exception("Mondknotengrafik konnte nicht erstellt werden")
+        raise HTTPException(status_code=500, detail="Die Mondknotengrafik konnte nicht erstellt werden.")

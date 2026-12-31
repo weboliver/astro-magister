@@ -5,22 +5,19 @@ from typing import Dict, List, NamedTuple, Optional
 import asyncio
 import json
 import logging
-from app.routers._sse_utils import missing_chart_data_event, stream_error_event
+from app.routers._sse_utils import STREAM_ERROR_DETAIL, _save_stream_result_sync, iter_with_thinking_status, missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 from app.services.ephemeris import julday, planets, houses
+from app.services import transit_aspects
 from app.services.astro_env import (
     CONFIG_ORBS,
-    ORB_MATRIX,
     Chart,
-    aspclass,
     ensure_orbs,
-    planclass,
 )
 from app.services.planet_names import get_planet_name
-from app.static.aspect_names import get_aspect_english_by_index
 from app.static.zodiac_names import get_zodiac_name
 from datetime import datetime
-from pytz import timezone as pytz_timezone
+from app.services.tz_conversion import local_wall_to_utc
 from app.services.horoscope_graphics import build_chart_from_request, draw_chart_png
 from app.services.astro_env import ensure_astro_env
 from app.schemas.datetime_models import DateTimeRequest
@@ -110,8 +107,7 @@ def _to_utc_components(dt: DateObject):
     try:
         local_dt = datetime(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
         if dt.timezone:
-            local_dt = pytz_timezone(dt.timezone).localize(local_dt, is_dst=True)
-            local_dt = local_dt.astimezone(pytz_timezone('UTC'))
+            local_dt = local_wall_to_utc(local_dt, dt.timezone)
         return (
             local_dt.year,
             local_dt.month,
@@ -216,29 +212,8 @@ def _build_transits_bundle(req: TransitRequest, request: Request) -> TransitBund
     natal = _planet_entries(jd_birth, req.birth_location.latitude, req.birth_location.longitude)
     transit = _planet_entries(jd_transit, req.transit_location.latitude, req.transit_location.longitude)
 
-    # ensure each natal planet also records its natal-house fields in the cross-chart slots
-    for p in natal:
-        try:
-            p['house_at_natal_index'] = p.get('house_index')
-            p['house_at_natal'] = p.get('house')
-            p['house_at_natal_degree'] = p.get('house_degree')
-        except Exception as e:
-            logger.debug(f"Failed to set natal house fields: {e}")
-            p['house_at_natal_index'] = None
-            p['house_at_natal'] = None
-            p['house_at_natal_degree'] = None
-
-    # ensure each transit planet also records its transit-house fields in the cross-chart slots
-    for p in transit:
-        try:
-            p['house_at_transit_index'] = p.get('house_index')
-            p['house_at_transit'] = p.get('house')
-            p['house_at_transit_degree'] = p.get('house_degree')
-        except Exception as e:
-            logger.debug(f"Failed to set transit house fields: {e}")
-            p['house_at_transit_index'] = None
-            p['house_at_transit'] = None
-            p['house_at_transit_degree'] = None
+    # own house fields for both entry lists (cross-chart slots)
+    transit_aspects.copy_house_slots(natal, transit)
 
     # compute houses lists for cross-checking
     try:
@@ -253,80 +228,23 @@ def _build_transits_bundle(req: TransitRequest, request: Request) -> TransitBund
         natal_houses = [None] * 12
 
     # annotate natal planets with their house in the transit chart
+    transit_aspects.annotate_natal_planets_with_transit_houses(natal, transit_houses)
+
+    # ensure natal_houses look valid; if not, try recomputing
     try:
-        th_chart = Chart()
-        th_chart.houses = list(transit_houses)
-        for p in natal:
-            try:
-                plon = p.get('longitude')
-                hidx = th_chart.which_house(plon)
-                hlab = th_chart.house_label(hidx)
-                cusp = th_chart.houses[hidx]
-                deg_from_cusp = (plon - cusp) % 360.0
-                if deg_from_cusp < 0:
-                    deg_from_cusp += 360.0
-                di = int(deg_from_cusp)
-                mi = int((deg_from_cusp - di) * 60)
-                p['house_at_transit_index'] = hidx
-                p['house_at_transit'] = hlab
-                p['house_at_transit_degree'] = f"{di:02d}\u00b0 {mi:02d}\u2032"
-            except Exception as e:
-                logger.debug(f"Failed to calculate transit house: {e}")
-                p['house_at_transit_index'] = None
-                p['house_at_transit'] = None
-                p['house_at_transit_degree'] = None
+        valid = any(isinstance(x, (int, float)) for x in natal_houses)
     except Exception as e:
-        logger.debug(f"Failed to set transit house fields: {e}")
+        logger.debug(f"Failed to validate natal houses: {e}")
+        valid = False
+    if not valid:
+        try:
+            natal_houses = houses(jd_birth, req.birth_location.latitude, req.birth_location.longitude) or [None] * 12
+        except Exception as e:
+            logger.warning(f"Failed to recompute natal houses: {e}")
+            natal_houses = [None] * 12
 
     # annotate transit planets with their house in the natal chart
-    try:
-        nh_chart = Chart()
-        # ensure natal_houses look valid; if not, try recomputing
-        try:
-            valid = any(isinstance(x, (int, float)) for x in natal_houses)
-        except Exception as e:
-            logger.debug(f"Failed to validate natal houses: {e}")
-            valid = False
-        if not valid:
-            try:
-                natal_houses = houses(jd_birth, req.birth_location.latitude, req.birth_location.longitude) or [None] * 12
-            except Exception as e:
-                logger.warning(f"Failed to recompute natal houses: {e}")
-                natal_houses = [None] * 12
-
-        nh_chart.houses = list(natal_houses)
-        for p in transit:
-            plon = p.get('longitude')
-            hidx = None
-            try:
-                hidx = nh_chart.which_house(plon)
-            except Exception as e:
-                logger.debug(f"Failed to get natal house: {e}")
-                hidx = None
-
-            if hidx is None or not (0 <= hidx < len(nh_chart.houses)):
-                p['house_at_natal_index'] = None
-                p['house_at_natal'] = None
-                p['house_at_natal_degree'] = None
-                continue
-
-            cusp = nh_chart.houses[hidx]
-            if cusp is None:
-                p['house_at_natal_index'] = None
-                p['house_at_natal'] = None
-                p['house_at_natal_degree'] = None
-                continue
-
-            deg_from_cusp = (plon - cusp) % 360.0
-            if deg_from_cusp < 0:
-                deg_from_cusp += 360.0
-            di = int(deg_from_cusp)
-            mi = int((deg_from_cusp - di) * 60)
-            p['house_at_natal_index'] = hidx
-            p['house_at_natal'] = nh_chart.house_label(hidx)
-            p['house_at_natal_degree'] = f"{di:02d}\u00b0 {mi:02d}\u2032"
-    except Exception:
-        pass
+    transit_aspects.annotate_transit_planets_with_natal_houses(transit, natal_houses)
 
     # ensure chart.orbs populated (same as other routers) so orb lookups work
     try:
@@ -344,107 +262,7 @@ def _build_transits_bundle(req: TransitRequest, request: Request) -> TransitBund
         transit_orbs = list(CONFIG_ORBS.get('transits', []))
 
     # compute aspects between each transit planet and each natal planet using configured orbs
-    aspects = []
-    # build filter sets (names lowercased and numeric ids) if requested
-    filter_names = set()
-    filter_ids = set()
-    try:
-        if req.filterplanets:
-            for item in req.filterplanets:
-                if item is None:
-                    continue
-                sval = str(item)
-                # try numeric id
-                try:
-                    filter_ids.add(int(sval))
-                except Exception:
-                    filter_names.add(sval.lower())
-    except Exception:
-        filter_names = set()
-        filter_ids = set()
-    try:
-        for ti, tplan in enumerate(transit):
-            tlon = tplan.get('longitude')
-            tname = tplan.get('planet_name')
-            # check filter: if provided, skip transit planets not listed
-            if req.filterplanets:
-                allowed = False
-                try:
-                    if isinstance(tplan.get('planet_id'), int) and tplan.get('planet_id') in filter_ids:
-                        allowed = True
-                except Exception:
-                    pass
-                try:
-                    if tname and tname.lower() in filter_names:
-                        allowed = True
-                except Exception:
-                    pass
-                if not allowed:
-                    continue
-            for ni, nplan in enumerate(natal):
-                nlon = nplan.get('longitude')
-                nname = nplan.get('planet_name')
-                sep = abs(tlon - nlon)
-                if sep > 180.0:
-                    sep = 360.0 - sep
-                nsig = int(sep // 30)
-                orb = sep - nsig * 30
-                if orb > 20.0:
-                    nsig += 1
-                    orb = 30.0 - orb
-                aidx = nsig % 12
-                label = get_aspect_english_by_index(aidx)
-
-                # determine planclass indices for both planets using planet_id
-                t_pid = tplan.get('planet_id')
-                pc1 = planclass[t_pid] if isinstance(t_pid, int) and t_pid < len(planclass) else 0
-                acl = aspclass[aidx] if aidx < len(aspclass) else 0
-                orb1 = None
-                orb2 = None
-                gw = False
-                within = False
-                f1 = None
-                f2 = None
-                if orb <= 9.0:
-                    if pc1 < len(ORB_MATRIX) and acl < len(ORB_MATRIX[pc1]):
-                        orb1 = ORB_MATRIX[pc1][acl]
-                    if ti < len(transit_orbs):
-                        orb2 = transit_orbs[ti]
-                    if orb2 and orb <= orb2:
-                        if orb1 and orb1 > 0:
-                            f1 = orb / orb1
-                        if orb2 > 0:
-                            f2 = orb / orb2
-                        within = f2 is not None and f2 <= 1.0
-                        aspects.append({
-                            'transit_index': ti,
-                            'transit_name': tname,
-                            'p1': ti,
-                            'p1_name': tname,
-                            'transit_sign_index': tplan.get('sign_index'),
-                            'transit_sign': tplan.get('sign'),
-                            'transit_house_index': tplan.get('house_index'),
-                            'transit_house': tplan.get('house'),
-                            'transit_house_degree': tplan.get('house_degree'),
-                            'natal_index': ni,
-                            'natal_name': nname,
-                            'p2': ni,
-                            'p2_name': nname,
-                            'natal_sign_index': nplan.get('sign_index'),
-                            'natal_sign': nplan.get('sign'),
-                            'natal_house_index': nplan.get('house_index'),
-                            'natal_house': nplan.get('house'),
-                            'natal_house_degree': nplan.get('house_degree'),
-                            'aspect': label,
-                            'separation': round(sep, 4),
-                            'orb': round(orb, 4),
-                            'f1': f1,
-                            'f2': f2,
-                            'gw': gw,
-                            'within_orb': within,
-                        })
-    except Exception:
-        aspects = []
+    aspects = transit_aspects.compute_transit_aspects(transit, natal, transit_orbs, req.filterplanets)
 
     # group aspects according to request: by 'aspect' label or by transit planet
     grouped = {}
@@ -542,7 +360,7 @@ async def transits_stream(req: TransitRequest, request: Request):
     provider = None
     summary_prompt = ""
     try:
-        result = _build_transits_response(req, request)
+        result = await asyncio.to_thread(_build_transits_response, req, request)
         response_data = result.model_dump()
         summary_data = response_data.pop("summary")
         if summary_data:
@@ -555,7 +373,7 @@ async def transits_stream(req: TransitRequest, request: Request):
             provider = get_chat_provider(role_type=role_name)
             cached_summary = provider.get_cached(summary_prompt, TRANSITS_SYSTEM_PROMPT)
             if cached_summary is None:
-                rate_limit = check_ai_rate_limit(request, user_id=user['id'] if user else None, feature='transits')
+                rate_limit = await asyncio.to_thread(check_ai_rate_limit, request, user_id=user['id'] if user else None, feature='transits')
                 if not rate_limit.allowed:
                     log_auth_event(
                         event_type='ai_rate_limited',
@@ -575,7 +393,7 @@ async def transits_stream(req: TransitRequest, request: Request):
         raise
     except Exception as exc:
         logger.exception("Error preparing /transits/stream")
-        raise HTTPException(status_code=400, detail=f"Error calculating transits: {exc}")
+        raise HTTPException(status_code=400, detail="Die Transite konnten nicht berechnet werden.")
 
     async def event_stream():
         if not summary_prompt:
@@ -587,75 +405,19 @@ async def transits_stream(req: TransitRequest, request: Request):
 
         yield _sse_event("meta", response_data)
 
-        if cached_summary is not None:
+        if cached_summary is not None and cached_summary.strip():
             yield _sse_event("done", {"summary": cached_summary})
             if summary_prompt and user:
                 try:
-                    db = get_session()
-                    try:
-                        _interp_id = _istore.save_or_append_stream_result(
-                            db,
-                            user_id=user['id'],
-                            interpretation_id=getattr(req, 'interpretation_id', None),
-                            user_question=getattr(req, 'additional_question', None) or "",
-                            query_content=summary_prompt or "",
-                            assistant_content=cached_summary,
-                            user_persons_id=getattr(req, 'person_id', None),
-                            context_type="transits",
-                            model=provider.model_name,
-                            interp_year=req.transitdate.year,
-                            interp_month=req.transitdate.month,
-                            interp_day=req.transitdate.day,
-                            interp_hour=req.transitdate.hour,
-                            interp_minute=req.transitdate.minute,
-                            location_latitude=req.birth_location.latitude,
-                            location_longitude=req.birth_location.longitude,
-                            transit_location_latitude=req.transit_location.latitude,
-                            transit_location_longitude=req.transit_location.longitude,
-                        )
-                        yield _sse_event("saved", {"interpretation_id": _interp_id})
-                    finally:
-                        db.close()
-                except Exception:
-                    logger.exception("Failed to save cached interpretation for transits")
-            return
-
-        try:
-            async for chunk in provider.stream_completion(
-                summary=summary_prompt,
-                system_prompt=TRANSITS_SYSTEM_PROMPT,
-            ):
-                summary_parts.append(chunk)
-                yield _sse_event("summary_delta", {"content": chunk})
-
-            if not summary_parts:
-                try:
-                    text = await asyncio.to_thread(
-                        provider.chat_completion,
-                        summary_prompt,
-                        TRANSITS_SYSTEM_PROMPT,
-                    )
-                    summary_parts = [text]
-                except Exception:
-                    logger.exception("Synchronous fallback to chat_completion failed for transits")
-
-            full_summary = "".join(summary_parts)
-            try:
-                provider.cache_result(summary_prompt, TRANSITS_SYSTEM_PROMPT, full_summary)
-            except Exception:
-                logger.exception("Failed to set cache for transits")
-
-            yield _sse_event("done", {"summary": full_summary})
-            try:
-                db = get_session()
-                try:
-                    _interp_id = _istore.save_or_append_stream_result(
-                        db,
+                    _interp_id = await asyncio.to_thread(
+                        _save_stream_result_sync,
+                        _istore,
+                        get_session,
                         user_id=user['id'],
                         interpretation_id=getattr(req, 'interpretation_id', None),
                         user_question=getattr(req, 'additional_question', None) or "",
                         query_content=summary_prompt or "",
-                        assistant_content=full_summary,
+                        assistant_content=cached_summary,
                         user_persons_id=getattr(req, 'person_id', None),
                         context_type="transits",
                         model=provider.model_name,
@@ -670,8 +432,71 @@ async def transits_stream(req: TransitRequest, request: Request):
                         transit_location_longitude=req.transit_location.longitude,
                     )
                     yield _sse_event("saved", {"interpretation_id": _interp_id})
-                finally:
-                    db.close()
+                except Exception:
+                    logger.exception("Failed to save cached interpretation for transits")
+            return
+
+        try:
+            async for kind, chunk in iter_with_thinking_status(
+                provider,
+                provider.stream_completion(
+                    summary=summary_prompt,
+                    system_prompt=TRANSITS_SYSTEM_PROMPT,
+                ),
+            ):
+                if kind == "status":
+                    yield _sse_event("status", {"phase": "thinking"})
+                    continue
+                summary_parts.append(chunk)
+                yield _sse_event("summary_delta", {"content": chunk})
+
+            # Fehler des einmaligen Fallbacks laufen in den äußeren `except` und
+            # erreichen den Browser als bewusst formulierter Provider-Text bzw.
+            # STREAM_ERROR_DETAIL.
+            if not summary_parts:
+                text = await asyncio.to_thread(
+                    provider.chat_completion,
+                    summary_prompt,
+                    TRANSITS_SYSTEM_PROMPT,
+                )
+                summary_parts = [text]
+
+            full_summary = "".join(summary_parts)
+            if not full_summary.strip():
+                yield _sse_event("error", {"detail": STREAM_ERROR_DETAIL})
+                return
+            try:
+                provider.cache_result(summary_prompt, TRANSITS_SYSTEM_PROMPT, full_summary)
+            except Exception:
+                logger.exception("Failed to set cache for transits")
+
+            yield _sse_event("done", {"summary": full_summary})
+            try:
+                _interp_id = await asyncio.to_thread(
+                    _save_stream_result_sync,
+                    _istore,
+                    get_session,
+                    user_id=user['id'],
+                    interpretation_id=getattr(req, 'interpretation_id', None),
+                    user_question=getattr(req, 'additional_question', None) or "",
+                    query_content=summary_prompt or "",
+                    assistant_content=full_summary,
+                    user_persons_id=getattr(req, 'person_id', None),
+                    context_type="transits",
+                    model=provider.model_name,
+                    thinking_blocks=getattr(provider, "collected_thinking_blocks", []),
+                    thinking_reasoning_effort=getattr(provider, "reasoning_effort", None),
+                    interp_year=req.transitdate.year,
+                    interp_month=req.transitdate.month,
+                    interp_day=req.transitdate.day,
+                    interp_hour=req.transitdate.hour,
+                    interp_minute=req.transitdate.minute,
+                    location_latitude=req.birth_location.latitude,
+                    location_longitude=req.birth_location.longitude,
+                    transit_location_latitude=req.transit_location.latitude,
+                    transit_location_longitude=req.transit_location.longitude,
+                )
+                yield _sse_event("saved", {"interpretation_id": _interp_id})
             except Exception:
                 logger.exception("Failed to save interpretation after transits stream")
         except Exception as exc:
@@ -758,4 +583,5 @@ def transits_graphic(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Error rendering transit graphic: {exc}")
+        logger.exception("Transitgrafik konnte nicht erstellt werden")
+        raise HTTPException(status_code=500, detail="Die Transitgrafik konnte nicht erstellt werden.")

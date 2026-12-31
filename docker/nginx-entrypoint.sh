@@ -143,6 +143,60 @@ start_renew_loop() {
     ) &
 }
 
+# Phase 65, WR-05/D-21: nach jeder Rotation müssen die aktiven Logdateien wieder
+# existieren. Fehlt eine Datei, wird sie leer angelegt; scheitert das, bleibt die
+# Warnung auf stderr sichtbar. Die Umleitung steht in einer eigenen Subshell, weil
+# ein Umleitungsfehler an einem Special Builtin (`:`) die nicht interaktive Shell
+# sonst sofort beendet — auch links von `||`.
+ensure_log_files() {
+    _log_dir="${1:-/var/log/nginx}"
+    for _log_file in "$_log_dir/access.log" "$_log_dir/error.log"; do
+        if [ ! -e "$_log_file" ]; then
+            ( : > "$_log_file" ) 2>/dev/null || echo "[nginx] WARN: $_log_file fehlt und ist nicht anlegbar" >&2
+        fi
+    done
+}
+
+# Phase 65, WR-05/D-21: ein logrotate-Fehlschlag darf die 90-Tage-Frist nicht still
+# brechen — warnen, aktive Logdateien prüfen/anlegen und `nginx -s reopen` wiederholen.
+# Der Merker `_reopen_pending` haelt einen gescheiterten Reopen ueber die Durchlaeufe
+# fest, weil die Schleife vor `exec nginx` startet: ohne Wiederholung schriebe nginx
+# bis zur naechsten Tagesrotation in die archivierte Datei. Eine Shell-Variable reicht,
+# weil alle Durchlaeufe in derselben Subshell laufen und ein Containerneustart nginx
+# frische Dateien oeffnen laesst. Kein Befehl darf unter `set -eu` die Subshell beenden.
+logrotate_once() {
+    _log_dir="${1:-/var/log/nginx}"
+    if ! logrotate -s "$_log_dir/.logrotate.status" /etc/nginx/logrotate.conf; then
+        echo "[nginx] WARN: logrotate fehlgeschlagen — aktive Logdateien werden geprüft und Reopen wiederholt" >&2
+        _reopen_pending=1
+    fi
+    ensure_log_files "$_log_dir"
+    if [ "${_reopen_pending:-0}" = "1" ]; then
+        if nginx -s reopen 2>/dev/null; then
+            _reopen_pending=0
+        else
+            echo "[nginx] WARN: nginx -s reopen fehlgeschlagen" >&2
+        fi
+    fi
+    find "$_log_dir" -maxdepth 1 -type f -name '*.log-*' -mtime +89 -delete || true
+}
+
+# D-21: harte 90-Tage-Frist für Zugriffs- und Error-Log. Die Schleife läuft wie die
+# Zertifikats-Erneuerung als Hintergrund-Subshell unter UID 1000 statt über crond (siehe
+# Kommentar über start_renew_loop). Der `find`-Rückfall ist Pflicht, nicht optional:
+# ohne Zustandsdatei rotiert logrotate beim ersten Lauf nicht, `maxage` greift nur bei
+# einer tatsächlichen Rotation, und ein Stillstand holt keine überalterten Dateien nach
+# (A-65-03). `|| true` an jedem Befehl ist Pflicht wie oben: das Entrypoint erbt
+# `set -e`, ein Fehlschlag darf PID 1 nicht beenden.
+start_logrotate_loop() {
+    (
+        while :; do
+            logrotate_once /var/log/nginx
+            sleep 3600
+        done
+    ) &
+}
+
 # Begrenztes Warten auf das Ende des Bootstrap-Masters (maximal 10 s). Grund: im
 # Fallback-Zweig meldete `nginx -s reload` gemessen `invalid PID number "" in
 # "/run/nginx.pid"` — plausibel ein Rennen, bei dem der alte Master beim Beenden das
@@ -171,6 +225,10 @@ if is_truthy "$DEBUG_MODE"; then
 fi
 
 render_http_conf "$ACTIVE_SERVER_NAME" "$CANONICAL_SOURCES" "$CANONICAL_HOST" "$CANONICAL_MODE"
+
+# D-21: startet vor jedem `exec nginx`-Zweig (DEBUG mit/ohne mkcert und Normalzweig),
+# damit die 90-Tage-Frist auch beim Bootstrap-nginx und im Debug-Betrieb läuft.
+start_logrotate_loop
 
 if is_truthy "$DEBUG_MODE"; then
     if have_dev_certificate; then

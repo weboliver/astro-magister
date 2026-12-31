@@ -66,24 +66,37 @@ ZODIAC_CODEPOINTS: dict[int, int] = {
     11: 0x73,  # s = Pisces
 }
 
+# Measured against Astro-Nex.ttf (Phase 69, COVR-01): 'earth' has no font
+# character (it carried mars' 'k' and shifted every later planet by one,
+# leaving pluto on the moon node's 'v'). Earth is drawn in wiki_covers.
 PLANET_CODEPOINTS: dict[str, int] = {
     "sun":       0x64,  # d
     "moon":      0x66,  # f
     "mercury":   0x68,  # h
     "venus":     0x6A,  # j
-    "earth":     0x6B,  # k
-    "mars":      0x6C,  # l
-    "jupiter":   0x67,  # g
-    "saturn":    0x7A,  # z
-    "uranus":    0x78,  # x
-    "neptune":   0x63,  # c
-    "pluto":     0x76,  # v
+    "mars":      0x6B,  # k
+    "jupiter":   0x6C,  # l
+    "saturn":    0x67,  # g
+    "uranus":    0x7A,  # z
+    "neptune":   0x78,  # x
+    "pluto":     0x63,  # c
 }
 
 PLANET_NAMES: list[str] = [
-    "sun", "moon", "mercury", "venus", "earth",
+    "sun", "moon", "mercury", "venus",
     "mars", "jupiter", "saturn", "uranus", "neptune", "pluto",
 ]
+
+# Aspect words -> Astro-Nex.ttf characters '1'..'7' (Phase 69, COVR-04/05).
+ASPECT_CHARS: dict[str, str] = {
+    "conjunction": "1",
+    "semisextile": "2",
+    "sextile": "3",
+    "square": "4",
+    "trine": "5",
+    "quincunx": "6",
+    "opposition": "7",
+}
 
 
 # ═══════════════════════════════════════════════════════════════════════════

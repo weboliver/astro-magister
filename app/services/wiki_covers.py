@@ -31,6 +31,7 @@ import functools
 import hashlib
 import math
 import os
+import re
 import tempfile
 import threading
 import unicodedata
@@ -40,6 +41,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from app.services.glyph_renderer import (
+    ASPECT_CHARS,
     PLANET_CODEPOINTS,
     ZODIAC_CODEPOINTS,
     get_font_path,
@@ -66,7 +68,9 @@ GLYPHS: dict[str, dict] = {
     'moon':        {'char': chr(PLANET_CODEPOINTS['moon']),    'name': 'Mond',    'family': 'planet'},
     'mercury':     {'char': chr(PLANET_CODEPOINTS['mercury']), 'name': 'Merkur',  'family': 'planet'},
     'venus':       {'char': chr(PLANET_CODEPOINTS['venus']),   'name': 'Venus',   'family': 'planet'},
-    'earth':       {'char': chr(PLANET_CODEPOINTS['earth']),   'name': 'Erde',    'family': 'planet'},
+    # Earth carries no ``char`` — the font has no earth glyph (Phase 69, D-06),
+    # so ``_earth_mask`` draws the ⊕ like the houses below.
+    'earth':       {'name': 'Erde',    'family': 'planet'},
     'mars':        {'char': chr(PLANET_CODEPOINTS['mars']),    'name': 'Mars',    'family': 'planet'},
     'jupiter':     {'char': chr(PLANET_CODEPOINTS['jupiter']), 'name': 'Jupiter', 'family': 'planet'},
     'saturn':      {'char': chr(PLANET_CODEPOINTS['saturn']),  'name': 'Saturn',  'family': 'planet'},
@@ -133,7 +137,125 @@ BOX_W, BOX_H = int(COVER_W * 0.70), int(COVER_H * 0.62)   # 280 x 130
 REF_SIZE = 400
 WEBP_QUALITY, WEBP_METHOD = 88, 6
 COVER_LAYOUT = '400x210-fit-70x62-webp-q88-m6'
-COVER_RENDER_VERSION = '2'    # bump on every visible renderer change (D-07)
+ASPECT_LAYOUT = '400x210-aspect-1B-webp-q88-m6'
+COVER_RENDER_VERSION = '4'    # bump on every visible renderer change (D-07)
+
+# ── Aspect covers (Phase 69, COVR-04/05): keys ``asp:<planet>:<aspektwort>:<planet>`` ──
+# Ordered keys only — the chosen order stays (D-04) and the same planet may stand on
+# both sides (D-05). Earth is never an aspect partner; it has no font glyph.
+ASPECT_PLANETS: tuple[str, ...] = (
+    'sun', 'moon', 'mercury', 'venus', 'mars',
+    'jupiter', 'saturn', 'uranus', 'neptune', 'pluto',
+)
+ASPECT_NAMES_DE: dict[str, str] = {
+    'conjunction': 'Konjunktion',
+    'semisextile': 'Halbsextil',
+    'sextile': 'Sextil',
+    'square': 'Quadrat',
+    'trine': 'Trigon',
+    'quincunx': 'Quincunx',
+    'opposition': 'Opposition',
+}
+# Huber colours of the aspect sign, derived per background family and never stored
+# (D-03): lightened on the seven dark backgrounds, darkened on paper. Values are the
+# measured spike colours (min. contrast 4.67:1 dark / 4.73:1 paper).
+ASPECT_HUBER_DARK: dict[str, str] = {
+    'conjunction': '#FFB266',
+    'semisextile': '#7FDB7F',
+    'sextile': '#A6BFFF',
+    'square': '#FFA6A6',
+    'trine': '#A6BFFF',
+    'quincunx': '#7FDB7F',
+    'opposition': '#FFA6A6',
+}
+ASPECT_HUBER_LIGHT: dict[str, str] = {
+    'conjunction': '#A85400',
+    'semisextile': '#007A00',
+    'sextile': '#0000F7',
+    'square': '#C80000',
+    'trine': '#0000F7',
+    'quincunx': '#007A00',
+    'opposition': '#C80000',
+}
+ASPECT_GAP = 28           # px between the three signs (Entwurf Reihe 1B)
+ASPECT_PLANET_BOX = 90    # px; planets are fitted into 90x90 (D-01)
+ASPECT_SIGN_BOX = 60      # px; the aspect sign into 60x60, about two thirds (D-01)
+
+
+def parse_aspect_key(key) -> tuple[str, str, str] | None:
+    """Parse ``asp:<planetA>:<aspektwort>:<planetB>`` — order kept (D-04), A=B allowed (D-05).
+
+    The single parser every validation point goes through: exactly the ``asp:``
+    prefix plus three segments, both planets among the ten font planets (never
+    earth) and the aspect word among the seven ``ASPECT_CHARS`` keys. Anything
+    else is ``None`` — no sorting, no free text.
+    """
+    if not isinstance(key, str):
+        return None
+    parts = key.split(':')
+    if len(parts) != 4 or parts[0] != 'asp':
+        return None
+    _, planet_a, aspect_word, planet_b = parts
+    if planet_a not in ASPECT_PLANETS or planet_b not in ASPECT_PLANETS:
+        return None
+    if aspect_word not in ASPECT_CHARS:
+        return None
+    return planet_a, aspect_word, planet_b
+
+
+def parse_single_aspect_key(key) -> str | None:
+    """Parse ``asp:<aspektwort>`` — a lone aspect sign without planets.
+
+    Same single-parser rule as :func:`parse_aspect_key`: exactly the ``asp:``
+    prefix plus one segment among the seven ``ASPECT_CHARS`` keys.
+    """
+    if not isinstance(key, str):
+        return None
+    parts = key.split(':')
+    if len(parts) != 2 or parts[0] != 'asp':
+        return None
+    if parts[1] not in ASPECT_CHARS:
+        return None
+    return parts[1]
+
+
+def is_cover_key(key) -> bool:
+    """True when *key* names a renderable cover: a ``GLYPHS`` entry or an aspect key."""
+    if not isinstance(key, str):
+        return False
+    return (
+        key in GLYPHS
+        or parse_aspect_key(key) is not None
+        or parse_single_aspect_key(key) is not None
+    )
+
+
+def cover_name_for(key) -> str | None:
+    """German name of a cover key (``GLYPHS`` name or ``A-de Aspekt-de B-de``), else ``None``."""
+    if not isinstance(key, str):
+        return None
+    if key in GLYPHS:
+        return GLYPHS[key]['name']
+    parsed = parse_aspect_key(key)
+    if parsed is None:
+        single = parse_single_aspect_key(key)
+        return ASPECT_NAMES_DE[single] if single is not None else None
+    planet_a, aspect_word, planet_b = parsed
+    return f"{GLYPHS[planet_a]['name']} {ASPECT_NAMES_DE[aspect_word]} {GLYPHS[planet_b]['name']}"
+
+
+def _aspect_huber_hex(aspect_word: str, bg_hex: str) -> str:
+    """Derived Huber colour of *aspect_word* on *bg_hex* (D-03) — computed, never stored."""
+    bg_key = bg_key_for_hex(bg_hex)
+    if bg_key is None:
+        # Every product-code caller passes a palette hex, so an unknown background
+        # is an impossible state here — fail loudly instead of silently assuming
+        # 'dark' (which would cache a low-contrast aspect sign under an immutable
+        # URL). Same loud failure as ``_ink_mask`` on empty ink (WR-02).
+        raise KeyError(bg_hex)
+    family = bg_preset(bg_key)['family']
+    table = ASPECT_HUBER_LIGHT if family == 'light' else ASPECT_HUBER_DARK
+    return table[aspect_word]
 # Cover files are served by nginx, which runs as a different user than the API.
 COVER_FILE_MODE = 0o644
 
@@ -277,6 +399,23 @@ def cover_options() -> dict:
         # the CMS never hard-codes a preset key (REVIEW WR-05).
         'tile_background': tile_background,
         'tile_glyph_color': tile_glyph_color,
+        # COVR-02/D-01 (Phase 70): the aspect-mode dropdown data — the 10 aspect
+        # planets in ASPECT_PLANETS order (never earth, names from GLYPHS) and the
+        # 7 aspects in ASPECT_NAMES_DE order (key = English aspect word for the
+        # asp: key, name = German name). The picker builds its three dropdowns
+        # from these lists only, so it needs no glyph knowledge of its own.
+        'aspect_planets': [
+            {'key': key, 'name': GLYPHS[key]['name']} for key in ASPECT_PLANETS
+        ],
+        'aspects': [
+            {'key': word, 'name': ASPECT_NAMES_DE[word]} for word in ASPECT_NAMES_DE
+        ],
+        # Lone aspect signs for the glyph-mode tile group: key = ``asp:<word>``
+        # (the syntax the renderer parses), name = German aspect name.
+        'aspect_glyphs': [
+            {'key': f'asp:{word}', 'name': ASPECT_NAMES_DE[word], 'family': 'aspect'}
+            for word in ASPECT_NAMES_DE
+        ],
     }
 
 
@@ -412,6 +551,113 @@ def suggest_glyph(name: str | None, category_name: str | None = None) -> str | N
     return None
 
 
+# Aspect detection (COVR-06/D-04/D-05/D-07, Phase 70): token-exact matching of the
+# planet – aspect – planet sequence. The planet token map is the GLYPH_KEYWORDS
+# vocabulary restricted to the ten aspect planets (earth/erde excluded, D-07, and
+# zodiac signs are not partners); the aspect token map holds only the seven German
+# names from ASPECT_NAMES_DE after _normalize (D-05) — English aspect words and
+# degree numbers never match. Token-exact (never substring) so "halbsextil" is not
+# misread as "sextil" and "mondknoten" does not count as "mond".
+_ASPECT_PLANET_TOKENS: dict[str, str] = {
+    keyword: glyph_key
+    for keyword, glyph_key in GLYPH_KEYWORDS
+    if glyph_key in ASPECT_PLANETS
+}
+_ASPECT_WORD_TOKENS: dict[str, str] = {
+    _normalize(name): word for word, name in ASPECT_NAMES_DE.items()
+}
+# Closed filler set allowed between the three parts (D-04 discretion, A-70-E4):
+# the same set in both gaps; any other word between the parts blocks detection.
+_ASPECT_FILLER_WORDS = frozenset({'im', 'in', 'zu', 'zum', 'zur', 'und', 'mit'})
+_ASPECT_SEPARATORS = re.compile(r'[-/–—]')
+
+
+def suggest_aspect(name: str | None) -> str | None:
+    """Suggest an aspect cover key from a title (COVR-06, D-04/D-05/D-07).
+
+    Pure string function like ``suggest_glyph`` (no DB, no Pillow): token-exact
+    scan, left to right, for planet – (fillers) – German aspect word – (fillers) –
+    planet, where both planets are among the ten aspect planets. The first complete
+    hit wins and keeps the title order (``Mond Quadrat Sonne`` stays
+    ``asp:moon:square:sun``); the same planet may stand on both sides (A = B).
+    ``None``/empty input and anything outside the whitelists (earth or a zodiac
+    sign as partner, degree numbers, English aspect words) yield ``None``.
+    """
+    if not name:
+        return None
+    normalized = _ASPECT_SEPARATORS.sub(' ', _normalize(str(name)))
+    tokens = [token for token in re.split(r'[^a-z0-9]+', normalized) if token]
+    for start, token in enumerate(tokens):
+        planet_a = _ASPECT_PLANET_TOKENS.get(token)
+        if planet_a is None:
+            continue
+        index = start + 1
+        while index < len(tokens) and tokens[index] in _ASPECT_FILLER_WORDS:
+            index += 1
+        if index >= len(tokens):
+            return None
+        aspect_word = _ASPECT_WORD_TOKENS.get(tokens[index])
+        if aspect_word is None:
+            continue
+        index += 1
+        while index < len(tokens) and tokens[index] in _ASPECT_FILLER_WORDS:
+            index += 1
+        if index >= len(tokens):
+            return None
+        planet_b = _ASPECT_PLANET_TOKENS.get(tokens[index])
+        if planet_b is None:
+            continue
+        # "Mond-Knoten"/"Mond Knoten" is the lunar node, never the Moon.
+        if planet_b == 'moon' and tokens[index + 1:index + 2] == ['knoten']:
+            continue
+        return f'asp:{planet_a}:{aspect_word}:{planet_b}'
+    return None
+
+
+def _keyword_hit(keywords, candidate) -> str | None:
+    """First hit of a pre-sorted keyword list in exactly one candidate.
+
+    Same matching logic ``suggest_glyph`` uses per candidate (longest keyword
+    first, substring on the normalized text); ``None``/empty yields ``None``.
+    """
+    if not candidate:
+        return None
+    haystack = _normalize(str(candidate))
+    for keyword, glyph_key in keywords:
+        if keyword in haystack:
+            return glyph_key
+    return None
+
+
+def suggest_cover(name: str | None, category_name: str | None = None) -> str | None:
+    """Suggest a cover key (aspect or glyph) for an entry (COVR-06, D-06).
+
+    Chain, in order: aspect in the title, glyph in the title, aspect in the
+    category name, glyph in the category name, house in the title, house in the
+    category name. Steps 2/4/5/6 preserve the existing ``suggest_glyph`` relative
+    order (glyph title > glyph category > house title > house category), so a
+    title without an aspect in title and category keeps exactly the suggestion
+    it had before (D-06 last sentence). ``suggest_glyph`` itself stays unchanged
+    for the bulk path, which never assigns aspect covers (D-13).
+    """
+    hit = suggest_aspect(name)
+    if hit is not None:
+        return hit
+    hit = _keyword_hit(GLYPH_KEYWORDS, name)
+    if hit is not None:
+        return hit
+    hit = suggest_aspect(category_name)
+    if hit is not None:
+        return hit
+    hit = _keyword_hit(GLYPH_KEYWORDS, category_name)
+    if hit is not None:
+        return hit
+    hit = _keyword_hit(HOUSE_KEYWORDS, name)
+    if hit is not None:
+        return hit
+    return _keyword_hit(HOUSE_KEYWORDS, category_name)
+
+
 # ── Ink measurement and rendering ────────────────────────────────────────────
 
 def _get_font(size: int) -> ImageFont.FreeTypeFont:
@@ -492,9 +738,12 @@ HOUSE_COUNT = 12
 def _house_mask(number: int, size: int = BOX_H) -> Image.Image:
     """L-mask of the house wheel: twelve sectors, the *number*-th one filled.
 
-    Sector 1 sits at the top and the wheel runs clockwise, the way a chart is read.
-    Drawn at 4x and scaled down so the diagonals stay smooth; the result is a ``size``
-    square, the height-bound geometry the planet glyphs use.
+    Sector 1 is centred on the 9 o'clock axis (the Ascendant) and the wheel runs
+    counterclockwise, the way a chart is read: each following house sits 30
+    degrees back, so house 10 lands on top (12 o'clock) and house 7 on the
+    3 o'clock axis. Drawn at 4x and scaled down so the diagonals stay smooth;
+    the result is a ``size`` square, the height-bound geometry the planet
+    glyphs use.
     """
     if not 1 <= number <= HOUSE_COUNT:
         raise ValueError(f'house number out of range: {number!r}')
@@ -504,7 +753,9 @@ def _house_mask(number: int, size: int = BOX_H) -> Image.Image:
     centre = canvas / 2
     radius = canvas / 2 - 4
     stroke = max(2, round(canvas * 0.026))
-    start = -90 + (number - 1) * 30 - 15
+    # Pillow angles grow clockwise from 3 o'clock: house 1 is centred at 180
+    # (9 o'clock) and counterclockwise means decreasing angles per house.
+    start = 180 - (number - 1) * 30 - 15
     box = [centre - radius, centre - radius, centre + radius, centre + radius]
     draw.pieslice(box, start, start + 30, fill=255)
     draw.ellipse(box, outline=255, width=stroke)
@@ -519,11 +770,35 @@ def _house_mask(number: int, size: int = BOX_H) -> Image.Image:
     return mask.resize((size, size), Image.LANCZOS)
 
 
+def _earth_mask(size: int = BOX_H) -> Image.Image:
+    """L-mask of the drawn earth sign ⊕ (D-06): circle with a cross through its centre.
+
+    Drawn at 4x like ``_house_mask`` and scaled down. The circle's bounding box is
+    the full canvas — Pillow draws the outline inward from the box, so the outer
+    diameter stays ``size`` px, exactly as large as a planet glyph. The stroke is
+    1/8 of the canvas (16 px at ``size`` 130, measured on the draft) so the ⊕ is as
+    bold as the font's sun ring; the vertical and horizontal bars run through the
+    centre in the same strength.
+    """
+    canvas = size * 4
+    mask = Image.new('L', (canvas, canvas), 0)
+    draw = ImageDraw.Draw(mask)
+    centre = canvas / 2
+    stroke = max(2, round(canvas * 0.125))
+    box = [0, 0, canvas - 1, canvas - 1]
+    draw.ellipse(box, outline=255, width=stroke)
+    draw.line([centre, 0, centre, canvas - 1], fill=255, width=stroke)
+    draw.line([0, centre, canvas - 1, centre], fill=255, width=stroke)
+    return mask.resize((size, size), Image.LANCZOS)
+
+
 def _glyph_mask(glyph_key: str) -> Image.Image:
-    """Ink mask for *glyph_key*: a font glyph for signs/planets, a drawn wheel for houses."""
+    """Ink mask for *glyph_key*: a font glyph for signs/planets, drawn for earth/houses."""
     spec = GLYPHS[glyph_key]
     if 'house' in spec:
         return _house_mask(spec['house'])
+    if glyph_key == 'earth':
+        return _earth_mask()
     return _ink_mask(spec['char'], fit_size(spec['char']))
 
 
@@ -536,14 +811,48 @@ def render_cover(glyph_key: str, bg_hex: str, fg_hex: str, tile: bool = False) -
 
     Raises ``KeyError`` for an unknown glyph key; callers validate the selection first.
     """
-    ink = _glyph_mask(glyph_key)
-
     image = Image.new('RGB', (COVER_W, COVER_H), bg_hex)
-    image.paste(
-        Image.new('RGB', ink.size, fg_hex),
-        (COVER_W // 2 - ink.width // 2, COVER_H // 2 - ink.height // 2),
-        ink,
-    )
+
+    parsed = parse_aspect_key(glyph_key)
+    single_word = parse_single_aspect_key(glyph_key) if parsed is None else None
+    if parsed is not None:
+        # Reihe 1B (D-01/D-02): planet – aspect sign – planet, set by the actual
+        # ink widths with 28 px gaps, the group centred on the cover. Planets
+        # carry the chosen fg colour, only the aspect sign its Huber colour.
+        planet_a, aspect_word, planet_b = parsed
+        parts = (
+            (GLYPHS[planet_a]['char'], ASPECT_PLANET_BOX, fg_hex),
+            (ASPECT_CHARS[aspect_word], ASPECT_SIGN_BOX, _aspect_huber_hex(aspect_word, bg_hex)),
+            (GLYPHS[planet_b]['char'], ASPECT_PLANET_BOX, fg_hex),
+        )
+        masks: list[tuple[Image.Image, str]] = []
+        for char, box, colour in parts:
+            ink = _ink_mask(char, REF_SIZE)
+            ink.thumbnail((box, box), Image.LANCZOS)
+            masks.append((ink, colour))
+        total_width = sum(ink.width for ink, _ in masks) + 2 * ASPECT_GAP
+        x = (COVER_W - total_width) // 2
+        for ink, colour in masks:
+            y = COVER_H // 2 - ink.height // 2
+            image.paste(Image.new('RGB', ink.size, colour), (x, y), ink)
+            x += ink.width + ASPECT_GAP
+    elif single_word is not None:
+        # A lone aspect sign under Glyph: one centred sign in the chosen symbol
+        # colour, fitted like every other glyph (the BOX geometry via fit_size).
+        char = ASPECT_CHARS[single_word]
+        ink = _ink_mask(char, fit_size(char))
+        image.paste(
+            Image.new('RGB', ink.size, fg_hex),
+            (COVER_W // 2 - ink.width // 2, COVER_H // 2 - ink.height // 2),
+            ink,
+        )
+    else:
+        ink = _glyph_mask(glyph_key)
+        image.paste(
+            Image.new('RGB', ink.size, fg_hex),
+            (COVER_W // 2 - ink.width // 2, COVER_H // 2 - ink.height // 2),
+            ink,
+        )
     if tile:
         image = image.resize(PREVIEW_VARIANTS['tile'], Image.LANCZOS)
 
@@ -561,7 +870,12 @@ def cover_hash(glyph_key: str, bg_hex: str, fg_hex: str) -> str:
     automatically produces new URLs for *every* entry — no data migration, no stale
     image behind a one-year ``immutable`` cache.
     """
-    payload = f'{glyph_key}|{bg_hex.upper()}|{fg_hex.upper()}|{COVER_LAYOUT}|{COVER_RENDER_VERSION}'
+    if parse_aspect_key(glyph_key) is not None or parse_single_aspect_key(glyph_key) is not None:
+        # Own prefix + own layout: aspect hashes can never collide with a GLYPHS
+        # hash, and aspect layout tuning does not churn the glyph URLs.
+        payload = f'aspect|{glyph_key}|{bg_hex.upper()}|{fg_hex.upper()}|{ASPECT_LAYOUT}|{COVER_RENDER_VERSION}'
+    else:
+        payload = f'{glyph_key}|{bg_hex.upper()}|{fg_hex.upper()}|{COVER_LAYOUT}|{COVER_RENDER_VERSION}'
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:32]
 
 
@@ -615,14 +929,17 @@ def write_cover(name: str, data: bytes) -> Path:
 def _hash_index() -> dict[str, tuple[str, str, str]]:
     """Map every renderable cover hash to its ``(glyph_key, bg_hex, fg_hex)`` params.
 
-    The set is finite and small — 35 glyphs x 50 allowed colour pairs = 1 750 entries —
-    so the render-on-miss path needs neither a database nor an inverse function: an
+    The set is finite — 35 glyphs x 50 allowed colour pairs = 1 750 entries plus
+    700 ordered aspect keys x 50 = 35 000 and 7 lone aspect signs x 50 = 350,
+    i.e. 37 100 in total — so the
+    render-on-miss path needs neither a database nor an inverse function: an
     unknown hash simply is not in the map, which bounds the renderable files to the
     whitelist. ``COVER_RENDER_VERSION`` is part of the hash, so a version bump builds a
     new index; tests clear it with ``_hash_index.cache_clear()``.
     """
     index: dict[str, tuple[str, str, str]] = {}
-    for glyph_key in GLYPHS:
+
+    def _add(glyph_key: str) -> None:
         for background in BG_PRESETS:
             for fg_key in allowed_fg_keys(background['key']):
                 foreground = fg_preset(fg_key)
@@ -631,6 +948,15 @@ def _hash_index() -> dict[str, tuple[str, str, str]]:
                     background['hex'],
                     foreground['hex'],
                 )
+
+    for glyph_key in GLYPHS:
+        _add(glyph_key)
+    for planet_a in ASPECT_PLANETS:
+        for aspect_word in ASPECT_CHARS:
+            for planet_b in ASPECT_PLANETS:
+                _add(f'asp:{planet_a}:{aspect_word}:{planet_b}')
+    for aspect_word in ASPECT_CHARS:
+        _add(f'asp:{aspect_word}')
     return index
 
 
@@ -648,7 +974,7 @@ def cover_url_for(glyph_key, bg_hex, fg_hex) -> str | None:
     that was later removed from the palette must degrade to "no image" instead of
     turning every entry response into a validation error.
     """
-    if not isinstance(glyph_key, str) or glyph_key not in GLYPHS:
+    if not is_cover_key(glyph_key):
         return None
     if not bg_hex or not fg_hex:
         return None
@@ -675,9 +1001,10 @@ def cover_alt_for(glyph_key) -> str | None:
     Never raises: this runs in every read path. ``None`` means the caller renders
     ``alt=""`` (a decorative image or no image at all).
     """
-    if not isinstance(glyph_key, str) or glyph_key not in GLYPHS:
+    name = cover_name_for(glyph_key)
+    if name is None:
         return None
-    return f'Symbol {GLYPHS[glyph_key]["name"]}'
+    return f'Symbol {name}'
 
 
 def default_cover_url() -> str | None:
@@ -721,7 +1048,7 @@ def cover_params_from_keys(glyph_key: str, bg_key: str, fg_key: str) -> dict:
     ``KeyError`` for an unknown key or a pair the palette does not allow; the schema
     already rejects both, this is the belt next to the braces.
     """
-    if glyph_key not in GLYPHS:
+    if not is_cover_key(glyph_key):
         raise KeyError(glyph_key)
 
     background = bg_preset(bg_key)

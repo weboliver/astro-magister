@@ -8,7 +8,7 @@ from app.services.astro_env import Chart, NeXDate
 from app.static.zodiac_names import get_zodiac_name
 from app import config as app_config
 from app.schemas.datetime_models import DateTimeRequest, PlanetPosition, CalcResponse
-from pytz import timezone as pytz_timezone
+from app.services.tz_conversion import utc_julday_components
 from app.services.planet_names import get_planet_name
 from app.schemas.datetime_models import PositionResponse
 from sqlalchemy import func
@@ -17,7 +17,7 @@ from app.db.session import get_session
 from app.db.models.locations import CountryName, WorldAdminRegion, Location
 from app.routers.auth import _get_user_from_request, require_authenticated_user
 router = APIRouter(tags=["positions"], dependencies=[Depends(require_authenticated_user)])
-from app.routers._sse_utils import missing_chart_data_event, stream_error_event
+from app.routers._sse_utils import STREAM_ERROR_DETAIL, _save_stream_result_sync, iter_with_thinking_status, missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 
 # Perplexity AI streaming/caching
@@ -82,21 +82,13 @@ def get_calc(
         CalcResponse with planet position, sign, house, and AI summary.
     """
     try:
-        # compute decimal hour in UT: if `timezone` is provided use it
-        decimal_hour = request.hour + request.minute / 60.0 + request.second / 3600.0
-        if getattr(request, 'timezone', None):
-            try:
-                local_dt = pytz_timezone(request.timezone).localize(
-                    __import__('datetime').datetime(
-                        request.year, request.month, request.day,
-                        request.hour, request.minute, request.second
-                    ), is_dst=True
-                )
-                ut = local_dt.astimezone(pytz_timezone('UTC'))
-                decimal_hour = ut.hour + ut.minute / 60.0 + ut.second / 3600.0
-            except Exception as e:
-                logger.warning(f"Timezone parse failed: {e}")
-        jd = julday(request.year, request.month, request.day, decimal_hour)
+        # UTC-Datum und UTC-Stunde als Paar (WR-07); unbekannte Zone -> lokal (D-07).
+        ut_year, ut_month, ut_day, decimal_hour = utc_julday_components(
+            request.year, request.month, request.day,
+            request.hour, request.minute, request.second,
+            getattr(request, 'timezone', None),
+        )
+        jd = julday(ut_year, ut_month, ut_day, decimal_hour)
         ephe_id = _EPHEMERIS_ID.get(planet_id, planet_id)
         flags, lon, error = calc_ut(jd, ephe_id, 4)
         # If Chiron (SE id 15) failed due to missing ephemeris path, try to reinitialize
@@ -108,7 +100,8 @@ def get_calc(
                 logger.warning(f"Failed to reinitialize Swiss Ephemeris for Chiron: {e}")
         speed_lon = None
         if error:
-            raise HTTPException(status_code=400, detail=f"Calculation error: {error}")
+            logger.error("Positionsberechnung fehlgeschlagen: %s", error)
+            raise HTTPException(status_code=400, detail="Die Position konnte nicht berechnet werden.")
         sign_idx = int(lon // 30) % 12
         deg_in_sign = lon - sign_idx * 30
         minutes = int((deg_in_sign - int(deg_in_sign)) * 60)
@@ -178,7 +171,8 @@ def get_calc(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error calculating position: {str(e)}")
+        logger.exception("Position konnte nicht berechnet werden")
+        raise HTTPException(status_code=400, detail="Die Position konnte nicht berechnet werden.")
 
 
 @router.post("/planets", response_model=CalcResponse)
@@ -199,20 +193,13 @@ def get_planets(
         9: "Pluto", 10: "Node", 11: "Lilith", 12: "Chiron",
     }
     try:
-        decimal_hour = request.hour + request.minute / 60.0 + request.second / 3600.0
-        if getattr(request, 'timezone', None):
-            try:
-                local_dt = pytz_timezone(request.timezone).localize(
-                    __import__('datetime').datetime(
-                        request.year, request.month, request.day,
-                        request.hour, request.minute, request.second
-                    ), is_dst=True
-                )
-                ut = local_dt.astimezone(pytz_timezone('UTC'))
-                decimal_hour = ut.hour + ut.minute / 60.0 + ut.second / 3600.0
-            except Exception:
-                pass
-        jd = julday(request.year, request.month, request.day, decimal_hour)
+        # UTC-Datum und UTC-Stunde als Paar (WR-07); unbekannte Zone -> lokal (D-07).
+        ut_year, ut_month, ut_day, decimal_hour = utc_julday_components(
+            request.year, request.month, request.day,
+            request.hour, request.minute, request.second,
+            getattr(request, 'timezone', None),
+        )
+        jd = julday(ut_year, ut_month, ut_day, decimal_hour)
         planet_list = []
         # compute houses once for the request location
         try:
@@ -297,7 +284,8 @@ def get_planets(
             summary=summary_text,
         )
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error calculating planets: {str(e)}")
+        logger.exception("Planetenpositionen konnten nicht berechnet werden")
+        raise HTTPException(status_code=400, detail="Die Planetenpositionen konnten nicht berechnet werden.")
 
 
 @router.post("/planets/stream")
@@ -321,7 +309,7 @@ async def get_planets_stream(payload: DateTimeRequest, request: Request):
     provider = None
     try:
         # Reuse existing logic to compute positions and a summary
-        result = get_planets(payload)
+        result = await asyncio.to_thread(get_planets, payload)
         summary_data = result.summary
         response_data = {
             "planets": [p.__dict__ for p in result.planets],
@@ -342,7 +330,7 @@ async def get_planets_stream(payload: DateTimeRequest, request: Request):
                 PLANETS_SYSTEM_PROMPT,
             )
             if cached_summary is None:
-                rate_limit = check_ai_rate_limit(request, user_id=user['id'] if user else None, feature='planets')
+                rate_limit = await asyncio.to_thread(check_ai_rate_limit, request, user_id=user['id'] if user else None, feature='planets')
                 if not rate_limit.allowed:
                     log_auth_event(
                         event_type='ai_rate_limited',
@@ -362,7 +350,7 @@ async def get_planets_stream(payload: DateTimeRequest, request: Request):
         raise
     except Exception as e:
         logger.exception("Error preparing /planets/stream")
-        raise HTTPException(status_code=400, detail=f"Error calculating planets: {str(e)}")
+        raise HTTPException(status_code=400, detail="Die Planetenpositionen konnten nicht berechnet werden.")
 
     async def event_stream():
         if not response_data["summary_prompt"]:
@@ -376,77 +364,19 @@ async def get_planets_stream(payload: DateTimeRequest, request: Request):
 
         yield _sse_event("meta", meta_payload)
 
-        if cached_summary is not None:
+        if cached_summary is not None and cached_summary.strip():
             yield _sse_event("done", {"summary": cached_summary})
             if user:
                 try:
-                    db = get_session()
-                    try:
-                        _interp_id = _istore.save_or_append_stream_result(
-                            db,
-                            user_id=user['id'],
-                            interpretation_id=getattr(payload, 'interpretation_id', None),
-                            user_question=getattr(payload, 'additional_question', None) or "",
-                            query_content=response_data["summary_prompt"] or "",
-                            assistant_content=cached_summary,
-                            user_persons_id=getattr(payload, 'person_id', None),
-                            context_type="planets",
-                            model=provider.model_name,
-                            interp_year=payload.year,
-                            interp_month=payload.month,
-                            interp_day=payload.day,
-                            interp_hour=getattr(payload, 'hour', None),
-                            interp_minute=getattr(payload, 'minute', None),
-                            location_latitude=getattr(payload, 'latitude', None),
-                            location_longitude=getattr(payload, 'longitude', None),
-                        )
-                        yield _sse_event("saved", {"interpretation_id": _interp_id})
-                    finally:
-                        db.close()
-                except Exception:
-                    logger.exception("Failed to save cached interpretation for planets")
-            return
-
-        try:
-            async for chunk in provider.stream_completion(
-                summary=response_data["summary_prompt"],
-                system_prompt=PLANETS_SYSTEM_PROMPT,
-            ):
-                summary_parts.append(chunk)
-                yield _sse_event("summary_delta", {"content": chunk})
-
-            if not summary_parts:
-                try:
-                    logger.debug("No streamed chunks received, invoking synchronous fallback for planets")
-                    text = await asyncio.to_thread(
-                        provider.chat_completion,
-                        response_data["summary_prompt"],
-                        PLANETS_SYSTEM_PROMPT,
-                    )
-                    summary_parts = [text]
-                    logger.debug("Fallback returned length=%d", len(text))
-                except Exception:
-                    logger.exception("Synchronous fallback to chat_completion failed for planets")
-
-            full_summary = "".join(summary_parts)
-            logger.debug("Assembled full planets summary, length=%d", len(full_summary))
-            try:
-                provider.cache_result(response_data["summary_prompt"], PLANETS_SYSTEM_PROMPT, full_summary)
-                logger.debug("Wrote full planets summary to cache")
-            except Exception:
-                logger.exception("Failed to set cache for planets")
-
-            yield _sse_event("done", {"summary": full_summary})
-            try:
-                db = get_session()
-                try:
-                    _interp_id = _istore.save_or_append_stream_result(
-                        db,
+                    _interp_id = await asyncio.to_thread(
+                        _save_stream_result_sync,
+                        _istore,
+                        get_session,
                         user_id=user['id'],
                         interpretation_id=getattr(payload, 'interpretation_id', None),
                         user_question=getattr(payload, 'additional_question', None) or "",
                         query_content=response_data["summary_prompt"] or "",
-                        assistant_content=full_summary,
+                        assistant_content=cached_summary,
                         user_persons_id=getattr(payload, 'person_id', None),
                         context_type="planets",
                         model=provider.model_name,
@@ -459,8 +389,73 @@ async def get_planets_stream(payload: DateTimeRequest, request: Request):
                         location_longitude=getattr(payload, 'longitude', None),
                     )
                     yield _sse_event("saved", {"interpretation_id": _interp_id})
-                finally:
-                    db.close()
+                except Exception:
+                    logger.exception("Failed to save cached interpretation for planets")
+            return
+
+        try:
+            async for kind, chunk in iter_with_thinking_status(
+                provider,
+                provider.stream_completion(
+                    summary=response_data["summary_prompt"],
+                    system_prompt=PLANETS_SYSTEM_PROMPT,
+                ),
+            ):
+                if kind == "status":
+                    yield _sse_event("status", {"phase": "thinking"})
+                    continue
+                summary_parts.append(chunk)
+                yield _sse_event("summary_delta", {"content": chunk})
+
+            # Fehler des einmaligen Fallbacks laufen in den äußeren `except` und
+            # erreichen den Browser als bewusst formulierter Provider-Text bzw.
+            # STREAM_ERROR_DETAIL.
+            if not summary_parts:
+                logger.debug("No streamed chunks received, invoking synchronous fallback for planets")
+                text = await asyncio.to_thread(
+                    provider.chat_completion,
+                    response_data["summary_prompt"],
+                    PLANETS_SYSTEM_PROMPT,
+                )
+                summary_parts = [text]
+                logger.debug("Fallback returned length=%d", len(text))
+
+            full_summary = "".join(summary_parts)
+            if not full_summary.strip():
+                yield _sse_event("error", {"detail": STREAM_ERROR_DETAIL})
+                return
+            logger.debug("Assembled full planets summary, length=%d", len(full_summary))
+            try:
+                provider.cache_result(response_data["summary_prompt"], PLANETS_SYSTEM_PROMPT, full_summary)
+                logger.debug("Wrote full planets summary to cache")
+            except Exception:
+                logger.exception("Failed to set cache for planets")
+
+            yield _sse_event("done", {"summary": full_summary})
+            try:
+                _interp_id = await asyncio.to_thread(
+                    _save_stream_result_sync,
+                    _istore,
+                    get_session,
+                    user_id=user['id'],
+                    interpretation_id=getattr(payload, 'interpretation_id', None),
+                    user_question=getattr(payload, 'additional_question', None) or "",
+                    query_content=response_data["summary_prompt"] or "",
+                    assistant_content=full_summary,
+                    user_persons_id=getattr(payload, 'person_id', None),
+                    context_type="planets",
+                    model=provider.model_name,
+                    thinking_blocks=getattr(provider, "collected_thinking_blocks", []),
+                    thinking_reasoning_effort=getattr(provider, "reasoning_effort", None),
+                    interp_year=payload.year,
+                    interp_month=payload.month,
+                    interp_day=payload.day,
+                    interp_hour=getattr(payload, 'hour', None),
+                    interp_minute=getattr(payload, 'minute', None),
+                    location_latitude=getattr(payload, 'latitude', None),
+                    location_longitude=getattr(payload, 'longitude', None),
+                )
+                yield _sse_event("saved", {"interpretation_id": _interp_id})
             except Exception:
                 logger.exception("Failed to save interpretation after planets stream")
         except Exception as exc:
@@ -622,6 +617,7 @@ def get_position(request: Request, country: str = Query(..., description="Countr
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error looking up position: {str(e)}")
+        logger.exception("Position konnte nicht ermittelt werden")
+        raise HTTPException(status_code=500, detail="Die Position konnte nicht ermittelt werden.")
     finally:
         session.close()

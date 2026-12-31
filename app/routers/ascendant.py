@@ -2,7 +2,7 @@
 from fastapi import APIRouter, HTTPException, Query
 from app.services.ephemeris import julday, houses
 from app.static.zodiac_names import get_zodiac_name
-from pytz import timezone as pytz_timezone
+from app.services.tz_conversion import local_wall_to_utc
 
 router = APIRouter(tags=["ascendant"])
 
@@ -20,21 +20,16 @@ def get_ascendant(
     birth_longitude: float = Query(0.0),
 ):
     """Public — compute ascendant sign from birth data via Swiss Ephemeris."""
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     naive_dt = datetime(birth_year, birth_month, birth_day, int(birth_hour), int(birth_minute), birth_second)
     try:
-        local_tz = pytz_timezone(birth_timezone)
-    except Exception:
-        local_tz = pytz_timezone("UTC")
-    try:
-        local_dt = local_tz.localize(naive_dt, is_dst=True)
-    except Exception:
-        local_dt = pytz_timezone("UTC").localize(naive_dt)
-    utc_dt = local_dt.astimezone(pytz_timezone("UTC"))
+        utc_dt = local_wall_to_utc(naive_dt, birth_timezone)
+    except (ValueError, OverflowError):
+        utc_dt = naive_dt.replace(tzinfo=timezone.utc)
     decimal_hour = utc_dt.hour + utc_dt.minute / 60.0 + utc_dt.second / 3600.0
 
-    jd = julday(birth_year, birth_month, birth_day, decimal_hour)
+    jd = julday(utc_dt.year, utc_dt.month, utc_dt.day, decimal_hour)
     h = houses(jd, birth_latitude, birth_longitude)
     if not h or len(h) < 1:
         raise HTTPException(status_code=400, detail="Could not compute houses")

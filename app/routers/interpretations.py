@@ -13,7 +13,12 @@ from app import config as app_config
 from app.db.models.interpretations import UserInterpretation
 from app.db.session import get_session
 from app.routers.auth import _get_user_from_request, require_authenticated_user
-from app.routers._sse_utils import stream_error_event
+from app.routers._sse_utils import (
+    FOLLOWUP_MEMBERS_ONLY_DETAIL,
+    STREAM_ERROR_DETAIL,
+    iter_with_thinking_status,
+    stream_error_event,
+)
 from app.schemas.interpretations import (
     FollowupMessageCreate,
     InterpretationCreate,
@@ -25,7 +30,11 @@ from app.schemas.interpretations import (
 from app.services.auth import is_poweruser
 from app.services import auth as auth_service
 from app.services import interpretation_store as store
-from app.services.providers import apply_output_budget, get_chat_provider
+from app.services.providers import (
+    ProviderRequestFailed,
+    apply_output_budget,
+    get_chat_provider,
+)
 from app.services import prompts
 from app.services.auth_security import (
     build_ai_rate_limit_error_detail,
@@ -56,6 +65,12 @@ logger = logging.getLogger(__name__)
 #:
 #: ``tests/test_followup_roles.py`` hält die Werte gegen die echten
 #: Konstruktor-Defaults beider Provider, damit sie nicht still darunter fallen.
+#:
+#: Plan 06 (70.1): Die Mistral-Defaults wurden mit der Budgetformel gegen die
+#: gemessenen Completion-Tokens der gewählten Varianten geprüft
+#: (Fortgeschritten 4129 → 6194, Experte 1443 → 2165) und bleiben unverändert
+#: (12288 bzw. 32768); daher bleiben auch die Folgefrage-Werte oben unverändert:
+#: Fortgeschritten bleibt Mistral-Default + 4096, Experte das Literal 36864.
 FOLLOWUP_OUTPUT_TOKENS: dict[str, int] = {
     "Laie": 9216,
     "Fortgeschritten": 16384,
@@ -114,6 +129,8 @@ def _to_list_item(interp: UserInterpretation) -> InterpretationListItem:
         interp_year=interp.interp_year,
         interp_month=interp.interp_month,
         interp_day=interp.interp_day,
+        interp_hour=interp.interp_hour,
+        interp_minute=interp.interp_minute,
         location_city=interp.location_city,
         user_persons_id=interp.user_persons_id,
         user_person_id_2=interp.user_person_id_2,
@@ -121,12 +138,16 @@ def _to_list_item(interp: UserInterpretation) -> InterpretationListItem:
         first_question=first_question,
     )
 
-    if interp.context_type == "synastry":
+    if interp.context_type in ("synastry", "combin_transits"):
         if interp.user_person and interp.user_person.name:
             item.user_person_name = interp.user_person.name
         elif interp.user_persons_id is None:
             item.user_person_name = "Eigenes Profil"
-        if interp.user_person_2 and interp.user_person_2.name:
+        if (
+            interp.user_person_2
+            and interp.user_person_2.user_id == interp.user_id
+            and interp.user_person_2.name
+        ):
             item.user_person_2_name = interp.user_person_2.name
         elif interp.user_person_id_2 is None:
             item.user_person_2_name = "Eigenes Profil"
@@ -153,8 +174,10 @@ def create_interpretation(payload: InterpretationCreate, request: Request):
         HTTPException: If unauthorized or person not found.
     """
     user = _require_user(request)
-    if payload.user_persons_id is not None:
-        person = auth_service.get_person(user["id"], payload.user_persons_id)
+    for person_id in (payload.user_persons_id, payload.user_person_id_2):
+        if person_id is None:
+            continue
+        person = auth_service.get_person(user["id"], person_id)
         if not person:
             raise HTTPException(status_code=403, detail="Person not found or access denied")
     db = get_session()
@@ -277,6 +300,122 @@ def delete_interpretation(interpretation_id: int, request: Request):
 
 
 # ---------------------------------------------------------------------------
+# Threadgebundene Session-Helfer für die Zusatzfrage (D-03)
+# ---------------------------------------------------------------------------
+
+
+def _load_interpretation_snapshot(user_id, interpretation_id):
+    """Load the plain interpretation snapshot; the session lives in this thread."""
+    db = get_session()
+    try:
+        interp = store.get_interpretation(db, user_id=user_id, interpretation_id=interpretation_id)
+        if interp is None:
+            return None
+        return {
+            "context_type": interp.context_type,
+            "user_persons_id": interp.user_persons_id,
+            "model": interp.model,
+        }
+    finally:
+        db.close()
+
+
+def _load_history_and_append_followup(user_id, interpretation_id, content, model=None, reasoning_effort=None):
+    """Load the history and persist user/query for a follow-up in one thread-bound session.
+
+    Mit ``model``/``reasoning_effort`` (Plan 70.1-05, D-13/D-14) werden die
+    gespeicherten Denk-Blöcke als ``thinking_by_position`` an
+    ``build_message_history`` gegeben; das Replay entscheidet dort selbst über
+    Modell-/Effort-Gleichheit je Runde, sonst bleibt der String-Pfad bestehen.
+    """
+    db = get_session()
+    try:
+        interp = store.get_interpretation(db, user_id=user_id, interpretation_id=interpretation_id)
+        if interp is None:
+            raise HTTPException(status_code=404, detail="Interpretation not found")
+        existing_messages = store.get_messages_ordered(db, interpretation_id)
+        thinking_by_position = {}
+        try:
+            for row in store.load_thinking_blocks(db, interpretation_id):
+                try:
+                    blocks = json.loads(row.blocks) if row.blocks else []
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    continue
+                thinking_by_position[row.position] = {
+                    "model": row.model,
+                    "reasoning_effort": row.reasoning_effort,
+                    "blocks": blocks,
+                }
+        except Exception:
+            # WR-08/D-14: Fehlende Blöcke (z. B. Migration noch nicht
+            # angewendet) dürfen die Folgefrage nicht scheitern lassen —
+            # Rollback und weiter ohne Replay.
+            db.rollback()
+            logger.exception(
+                "Denk-Blöcke konnten nicht geladen werden (interpretation=%d); Folgefrage ohne Replay",
+                interpretation_id,
+            )
+            thinking_by_position = {}
+        history = store.build_message_history(
+            existing_messages,
+            keep_full_rounds=3,
+            thinking_by_position=thinking_by_position,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+        history.append({"role": "user", "content": content})
+        next_pos = store.get_next_round_position(db, interpretation_id)
+        store.append_message(db, interp, role="user", content=content, position=next_pos)
+        store.append_message(db, interp, role="query", content=content, position=next_pos)
+        return history, next_pos
+    finally:
+        db.close()
+
+
+def _append_followup_assistant(
+    user_id, interpretation_id, content, position,
+    thinking_blocks=None, thinking_model=None, thinking_reasoning_effort=None,
+):
+    """Persist the assistant answer in its own thread-bound session.
+
+    Mit ``thinking_blocks`` (Plan 70.1-05, D-11) werden die Blöcke dieser
+    Runde unter derselben ``position`` gespeichert — nur bei nichtleerer
+    Liste; ohne Blöcke bleibt der Bestandspfad unverändert (D-14).
+    """
+    db = get_session()
+    try:
+        interp = store.get_interpretation(db, user_id=user_id, interpretation_id=interpretation_id)
+        if interp is None:
+            logger.warning(
+                "Interpretation %d was deleted while streaming; skipping assistant message",
+                interpretation_id,
+            )
+            return
+        store.append_message(db, interp, role="assistant", content=content, position=position)
+        if thinking_blocks:
+            # WR-01/D-14: Die Antwort ist bereits gespeichert; ein Fehler beim
+            # optionalen Block-Speichern darf sie nicht als verloren melden.
+            try:
+                store.save_thinking_blocks(
+                    db,
+                    interpretation_id,
+                    position,
+                    model=thinking_model,
+                    reasoning_effort=thinking_reasoning_effort,
+                    blocks=thinking_blocks,
+                )
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "Denk-Blöcke konnten nicht gespeichert werden (interpretation=%d, position=%d)",
+                    interpretation_id,
+                    position,
+                )
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
 # POST /interpretations/{id}/messages  – Folgefrage stellen (SSE-Stream)
 # ---------------------------------------------------------------------------
 
@@ -301,26 +440,21 @@ async def followup_message(
             or rate limited.
     """
     user = _require_user(request)
-    db = get_session()
 
     try:
-        interp = store.get_interpretation(db, user_id=user["id"], interpretation_id=interpretation_id)
-        if interp is None:
+        snapshot = await asyncio.to_thread(_load_interpretation_snapshot, user["id"], interpretation_id)
+        if snapshot is None:
             raise HTTPException(status_code=404, detail="Interpretation not found")
 
         if not is_poweruser(user["id"]):
             raise HTTPException(
                 status_code=403,
-                detail='Zusatzfragen sind nur für zahlende Mitglieder verfügbar. Bitte unterstützen Sie uns über Buy me a coffee: https://buymeacoffee.com/shinengakic',
+                detail=FOLLOWUP_MEMBERS_ONLY_DETAIL,
             )
 
         # Rate-Limit vor dem Streamen prüfen — der Feature-Name ist der persistierte
         # context_type, damit Zusatzfrage und Erstauswertung denselben Zähler treffen (D-12).
-        rate_limit = check_ai_rate_limit(
-            request,
-            user_id=user["id"],
-            feature=interp.context_type or 'interp',
-        )
+        rate_limit = await asyncio.to_thread(check_ai_rate_limit, request, user_id=user["id"], feature=snapshot["context_type"] or 'interp')
         if not rate_limit.allowed:
             log_auth_event(
                 event_type="ai_rate_limited",
@@ -337,48 +471,53 @@ async def followup_message(
                 headers={"Retry-After": str(rate_limit.retry_after_seconds)},
             )
 
-        # Bisherige Kette laden und neue Frage anhängen (nur query + assistant als
-        # Kontext; ältere Runden werden beim Lesen mechanisch verdichtet — D-11/D-23).
-        existing_messages = store.get_messages_ordered(db, interpretation_id)
-        history = store.build_message_history(existing_messages, keep_full_rounds=3)
-        history.append({"role": "user", "content": payload.content})
-
-        # Nächste Gesprächsrunde bestimmen
-        next_pos = store.get_next_round_position(db, interpretation_id)
-
-        # Nutzerfrage und Query sofort persistieren (beide mit identischer Position).
-        # Die query-Zeile trägt nur den neuen Fragetext: die verdichtete Historie
-        # entsteht beim Lesen, sonst verdoppelt sich der Kontext je Runde (D-23).
-        store.append_message(db, interp, role="user", content=payload.content, position=next_pos)
-        store.append_message(db, interp, role="query", content=payload.content, position=next_pos)
-
         # Stufe je Folgefrage neu auflösen (D-10): Subjekt ist bei Synastrie
         # user_persons_id, konsistent zur Hauptauswertung. Stufe und Modell hängen
         # zusammen — vorher ging hier gar keine Stufe an den Provider.
-        role_name = auth_service.get_role_name_for_subject(user["id"], interp.user_persons_id)
+        # Plan 70.1-05 (D-16): Provider **vor** dem Historienbau erzeugen, damit
+        # sein Modell/Effort die Soll-Werte für den Denk-Block-Abgleich liefern
+        # und die Folgefrage dasselbe Modell/dieselbe Denkstufe wie die
+        # Erstantwort derselben Stufe nutzt. Die Schutzschritte oben
+        # (Eigentümer-Snapshot, is_poweruser, Rate-Limit) bleiben davor bestehen.
+        role_name = auth_service.get_role_name_for_subject(user["id"], snapshot["user_persons_id"])
         if role_name not in prompts.STUFEN:
             role_name = "Laie"
 
         provider = get_chat_provider(role_type=role_name)
         apply_output_budget(provider, FOLLOWUP_OUTPUT_TOKENS[role_name])
-        model_name = interp.model or provider.model_name
+
+        # Bisherige Kette laden und neue Frage anhängen (nur query + assistant als
+        # Kontext; ältere Runden werden beim Lesen mechanisch verdichtet — D-11/D-23).
+        # Nutzerfrage und Query sofort persistieren (beide mit identischer Position).
+        history, next_pos = await asyncio.to_thread(
+            _load_history_and_append_followup,
+            user["id"],
+            interpretation_id,
+            payload.content,
+            model=provider.model_name,
+            reasoning_effort=getattr(provider, "reasoning_effort", None),
+        )
 
         # Der gemeinsame Regelblock fährt als führende System-Nachricht mit (TEXT-05):
         # derselbe Text, den system_prompt() komponiert, aber ohne Art-Struktur — die
         # Folgefrage wird damit keine zweite Vollauswertung. Die Liste ist neu und wird
         # nie persistiert, `history` bleibt unverändert (D-24, kein ABC-Keyword).
         messages_for_provider = [
-            {"role": "system", "content": prompts.rules_block(role_name)},
+            {
+                "role": "system",
+                "content": prompts.followup_rules_block(
+                    snapshot["context_type"], role_name
+                ),
+            },
             *history,
         ]
 
     except HTTPException:
-        db.close()
         raise
-    except Exception as e:
-        db.close()
+    except Exception:
         logger.exception("Error preparing followup for interpretation %d", interpretation_id)
-        raise HTTPException(status_code=500, detail=str(e))
+        # WR-08: Kein Ausnahmetext an den Browser (SQL, Tabellennamen, Hosts).
+        raise HTTPException(status_code=500, detail=STREAM_ERROR_DETAIL)
 
     async def event_stream():
         if app_config.DISABLE_AI:
@@ -388,25 +527,51 @@ async def followup_message(
             return
         summary_parts: list[str] = []
         try:
-            async for chunk in provider.stream_messages(messages_for_provider):
+            async for kind, chunk in iter_with_thinking_status(
+                provider,
+                provider.stream_messages(messages_for_provider),
+            ):
+                if kind == "status":
+                    yield _sse_event("status", {"phase": "thinking"})
+                    continue
                 summary_parts.append(chunk)
                 yield _sse_event("summary_delta", {"content": chunk})
 
             full_answer = "".join(summary_parts)
+            if not full_answer.strip():
+                yield _sse_event("error", {"detail": STREAM_ERROR_DETAIL})
+                return
 
-            # KI-Antwort persistieren
+            # KI-Antwort persistieren (Denk-Blöcke dieser Runde mitführen, D-11)
             try:
-                store.append_message(db, interp, role="assistant", content=full_answer, position=next_pos)
+                await asyncio.to_thread(
+                    _append_followup_assistant,
+                    user["id"],
+                    interpretation_id,
+                    full_answer,
+                    next_pos,
+                    thinking_blocks=getattr(provider, "collected_thinking_blocks", []),
+                    thinking_model=provider.model_name,
+                    thinking_reasoning_effort=getattr(provider, "reasoning_effort", None),
+                )
             except Exception as e:
                 logger.exception(f"Failed to persist assistant message for interpretation {interpretation_id}: {e}")
 
             yield _sse_event("done", {"summary": full_answer})
 
         except Exception as exc:
-            logger.exception("Error streaming followup for interpretation %d", interpretation_id)
+            if isinstance(exc, ProviderRequestFailed):
+                # WR-03: Der Anbieter meldet nur Typ/Grund; ein Traceback
+                # würde den (bereinigten) Fehlertext erneut ins Log bringen.
+                logger.error(
+                    "Error streaming followup for interpretation %d: type=%s reason=%s",
+                    interpretation_id,
+                    type(exc).__name__,
+                    exc.reason,
+                )
+            else:
+                logger.exception("Error streaming followup for interpretation %d", interpretation_id)
             yield stream_error_event(exc)
-        finally:
-            db.close()
 
     return StreamingResponse(
         event_stream(),

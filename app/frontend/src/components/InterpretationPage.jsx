@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react'
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import Flatpickr from 'react-flatpickr'
 import 'flatpickr/dist/flatpickr.css'
 import '../styles/tz.css'
@@ -18,6 +18,8 @@ import { usePageFrame } from '../routing/pageFrame'
 import { loadWikiLinks } from '../services/wikiLinks'
 import { useChartData } from '../hooks/useChartData'
 import { formatDegreeMinute, formatOrb, chartDataGroupHasRows } from '../utils/chartDataFormat'
+import { usePersonSelection } from '../contexts/PersonSelectionContext'
+import { buildInterpretationTitle, titleSourceFromInterpretation } from '../utils/interpretationTitle'
 import InterpretationThread from './InterpretationThread'
 
 /**
@@ -27,6 +29,8 @@ import InterpretationThread from './InterpretationThread'
  * wuerde die Seite neu laden und eine laufende Auswertung abbrechen. Quellenlinks aus der Antwort
  * bleiben unveraendert; `target`/`rel` stammen nie aus Daten, `href` wird unveraendert durchgereicht.
  */
+const COMBIN_RELOAD_BADGE_DELAY_MS = 150
+
 const wikiLinkComponents = {
   a: ({ node, href = '', ...props }) => {
     const isWiki = href.startsWith('/wiki/')
@@ -133,7 +137,11 @@ function ComposerForm({
     // des Links (das blurrt das Feld vor dem `mouseup`) und der Klick verpuffte. Der Guard ist
     // ein Vergleich, kein Timer und kein Flag; ein tatsächlich geänderter Entwurf geht weiterhin
     // durch denselben Pfad.
-    if (draft.slice(0, maxLength) !== value) onChange(draft.slice(0, maxLength))
+    // Enter-Versand: Der Blur entsteht erst durch das Sperren des Felds beim Absenden —
+    // `value` ist dann bereits geleert, der lokale `draft` aber noch der gesendete Text.
+    // Der Guard darf ihn nicht als „Änderung“ in den Seiten-State zurückschreiben, sonst
+    // steht die Frage nach dem Versand wieder im Feld.
+    if (value !== '' && draft.slice(0, maxLength) !== value) onChange(draft.slice(0, maxLength))
   }, [draft, onChange, maxLength, value])
 
   // D-11: Nach einem `403`/`429` fällt der Fokus auf `body` — die abgelehnte Runde war das
@@ -344,6 +352,7 @@ export default function InterpretationPage({
   hidePersonSelector,
   onHistoryLoad,
   historyUserPersonsId,
+  historyTimeZone,
   chartMarginTop,
   chartMinHeight,
   imageObjectFit,
@@ -354,6 +363,17 @@ export default function InterpretationPage({
   interpretDisabled,
   chartType,
   chartDataPayload,
+  layoutVariant = 'default',
+  chartBelow = null,
+  chartErrorNode = null,
+  chartEmptyContent = null,
+  chartDataOptions = undefined,
+  onChartDataStateChange = null,
+  chartHeadingRef = null,
+  chartDataRetryToken = 0,
+  interpretNotice = null,
+  pdfMetaRows = null,
+  chartMatchesAnswer = true,
 }) {
   // Hooks stehen unbedingt vor dem Guard: der Guard existiert genau deshalb, weil `state` für
   // possible-null gehalten wird. Stünde er davor, wechselte die Hook-Anzahl beim Übergang
@@ -390,9 +410,57 @@ export default function InterpretationPage({
     data: chartData,
     loading: chartDataLoading,
     error: chartDataError,
+    errorInfo: chartDataErrorInfo,
+    stale: chartDataStale,
     retry: retryChartData,
     loadForPrint: loadChartDataForPrint,
-  } = useChartData({ chartType, payload: chartDataPayload })
+  } = useChartData({
+    chartType,
+    payload: chartDataPayload,
+    cacheKeyExtra: chartDataOptions?.cacheKeyExtra ?? null,
+    immediate: chartDataOptions?.immediate ?? false,
+    keepOpenOnChange: chartDataOptions?.keepOpenOnChange ?? false,
+    resetKey: chartDataOptions?.resetKey ?? null,
+    keepPreviousData: chartDataOptions?.keepPreviousData ?? false,
+    structuredErrors: chartDataOptions?.structuredErrors ?? false,
+  })
+
+  // Wiederladen von der Seite aus (Token steigt nach einem Fehler): Clearing des Fehlers im
+  // Hook startet den Abruf erneut, wenn der Kasten aktiv ist.
+  useEffect(() => {
+    if (chartDataRetryToken > 0) retryChartData()
+  }, [chartDataRetryToken, retryChartData])
+
+  // Status-Callback über eine Ref: die Seite darf ihren State setzen, ohne den Effekt neu
+  // auszulösen (keine Render-Schleife).
+  const onChartDataStateChangeRef = useRef(onChartDataStateChange)
+  onChartDataStateChangeRef.current = onChartDataStateChange
+  useEffect(() => {
+    const callback = onChartDataStateChangeRef.current
+    if (!callback) return
+    callback({
+      open: chartDataOpen,
+      loading: chartDataLoading,
+      error: chartDataError,
+      errorInfo: chartDataErrorInfo ?? null,
+      data: chartData ?? null,
+      stale: chartDataStale,
+    })
+  }, [chartDataOpen, chartDataLoading, chartDataError, chartDataErrorInfo, chartData, chartDataStale])
+
+  // Nachlade-Plakette erst nach 150 ms zeigen (UI-SPEC): schnelle Antworten und Cache-Treffer
+  // sollen nicht flackern. `state` ist possible-null, deshalb vor dem Guard gelesen.
+  const stateImageLoading = Boolean(state?.imageLoading)
+  const stateChartImage = state?.chartImage ?? null
+  const [showReloadBadge, setShowReloadBadge] = useState(false)
+  useEffect(() => {
+    if (!(stateImageLoading && stateChartImage)) {
+      setShowReloadBadge(false)
+      return undefined
+    }
+    const timer = setTimeout(() => setShowReloadBadge(true), COMBIN_RELOAD_BADGE_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [stateImageLoading, stateChartImage])
 
   const chartToggleRef = useRef(null)
   const chartPanelRef = useRef(null)
@@ -418,6 +486,17 @@ export default function InterpretationPage({
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [chartDataOpen, closeChartData])
+
+  // Titel der Auswertung (68.1 D-04/D-05): Antwort-Momentaufnahme aus dem Thread plus
+  // Namensauflösung über Personenliste und eigenes Profil. Bewusst vor dem Guard, weil `state`
+  // possible-null ist und die Hook-Reihenfolge konstant bleiben muss.
+  const { persons } = usePersonSelection()
+  const threadTitleSource = state?.thread?.titleSource ?? null
+  const profileForTitle = state?.profile ?? null
+  const answerTitle = useMemo(
+    () => buildInterpretationTitle(threadTitleSource, { persons, profile: profileForTitle }),
+    [threadTitleSource, persons, profileForTitle]
+  )
 
   if (!state) return null
 
@@ -465,8 +544,9 @@ export default function InterpretationPage({
   const defaultHistoryLoad = (interp) => {
     setActiveInterpretationId(interp.id)
     // Die Runden entstehen direkt aus `role` + `position`; kein String-Aufbau und keine
-    // Vorbefüllung des optionalen Feldes (D-01/D-02).
-    thread.initFromHistory(interp.messages || [])
+    // Vorbefüllung des optionalen Feldes (D-01/D-02). Die Titelquelle kommt aus denselben
+    // gespeicherten Angaben wie die Runden (68.1 D-05).
+    thread.initFromHistory(interp.messages || [], titleSourceFromInterpretation(interp))
     // Ein Fehler der Erstantwort gehört zum vorherigen Kontext: ohne Reset stünde der alte
     // Fehlerkasten (und bei `403` ein zweiter Upsell-Link neben dem Bestandshinweis, D-15)
     // über dem frisch geladenen Thread. Ein erfolgreicher `resp` bleibt unangetastet.
@@ -514,229 +594,381 @@ export default function InterpretationPage({
   const showUpsellLink =
     summaryErrorStatus !== 403 && !(composerError && composerError.status === 403)
 
+  const keepPreviousChartData = Boolean(chartDataOptions?.keepPreviousData)
+
+  const chartImageNodeChartFirst = (
+    <img
+      src={chartImage}
+      alt={`${title} Diagramm`}
+      className={
+        showReloadBadge
+          ? 'chart-data-image combin-chart-image combin-chart-image--stale'
+          : 'chart-data-image combin-chart-image'
+      }
+    />
+  )
+
+  const chartDataPanelChartFirst = (
+    <div
+      className="chart-data-panel"
+      id="chart-data-panel"
+      data-testid="chart-data-panel"
+      ref={chartPanelRef}
+      role="region"
+      aria-label="Chart-Daten"
+      aria-busy={keepPreviousChartData && (chartDataLoading || chartDataStale) ? 'true' : undefined}
+    >
+      <div className="chart-data-head">
+        <h4 className="chart-data-title">Chart-Daten</h4>
+        <button
+          type="button"
+          className="chart-data-close"
+          aria-label="Chart-Daten schließen"
+          ref={chartCloseRef}
+          onClick={() => {
+            closeChartData()
+            chartToggleRef.current?.focus()
+          }}
+        >
+          ×
+        </button>
+      </div>
+      {chartDataLoading && !(keepPreviousChartData && chartDataStale) && (
+        <LoadingSpinner message="Chart-Daten werden geladen" />
+      )}
+      {chartDataError && <p className="chart-data-error" role="status">Chart-Daten konnten nicht geladen werden.</p>}
+      {chartDataError && (
+        <button
+          type="button"
+          className="chart-data-retry"
+          onClick={() => {
+            retryChartData()
+            // Der Button fällt sofort aus dem DOM; ohne diesen Sprung landete der Fokus auf `body`.
+            chartCloseRef.current?.focus()
+          }}
+        >
+          Erneut laden
+        </button>
+      )}
+      {!chartDataError && chartDataEmpty && (
+        <>
+          <p className="chart-data-empty">Keine Chart-Daten verfügbar.</p>
+          <p className="chart-data-empty">Für dieses Chart liegen keine Positionen oder Aspekte vor.</p>
+        </>
+      )}
+      {!chartDataError && (keepPreviousChartData && chartDataStale ? (
+        <div className="combin-chart-data-stale">
+          {chartDataGroups.map((group, index) => (
+            <ChartDataGroup key={`group-${index}`} group={group} showLabel={chartDataGroups.length > 1} />
+          ))}
+        </div>
+      ) : (
+        chartDataGroups.map((group, index) => (
+          <ChartDataGroup key={`group-${index}`} group={group} showLabel={chartDataGroups.length > 1} />
+        ))
+      ))}
+    </div>
+  )
+
+  const formBlock = (
+    <div className="container-400pt" style={{ flex: '1 1 360px', minWidth: 240 }}>
+      <div style={{ marginTop: 8, marginBottom: 8, display: 'none' }}>
+        <label>Datum & Uhrzeit</label>
+        <Flatpickr
+          value={datetimeLocal}
+          options={createPickerOptions()}
+          onChange={(dates) => {
+            const date = dates && dates[0]
+            if (!date) return
+            const y = date.getFullYear(); const m = date.getMonth() + 1; const d = date.getDate()
+            const hh = date.getHours(); const mm = date.getMinutes(); const ss = date.getSeconds()
+            setYear(y); setMonth(m); setDay(d); setHour(hh); setMinute(mm); setSecond(ss)
+            setDatetimeLocal(formatDateTimeValue(y, m, d, hh, mm, ss))
+          }}
+        />
+      </div>
+      {state.showAdvanced && (
+        <>
+          <label>Timezone</label>
+          <input className="tz-input" value={timezone} onChange={e => setTimezone(e.target.value)} />
+          <label>Latitude</label>
+          <input value={latitude} onChange={e => setLatitude(e.target.value)} />
+          <label>Longitude</label>
+          <input value={longitude} onChange={e => setLongitude(e.target.value)} />
+        </>
+      )}
+      {profile?.id && (
+        <InterpretationHistoryDropdown
+          contextType={historyContextType}
+          userPersonsId={historyUserPersonsId ?? selectedPerson?.id ?? null}
+          refreshToken={activeInterpretationId || dropdownRefreshToken}
+          selectedInterpretationId={activeInterpretationId}
+          yearOnly={chartHistoryYearOnly}
+          locked={loading}
+          timeZone={historyTimeZone}
+          onClear={() => {
+            thread.reset()
+            setActiveInterpretationId(null)
+            setShowSummary(false)
+            setAdditionalQuestion('')
+            setCurrentFollowup('')
+          }}
+          onLoad={onHistoryLoad || defaultHistoryLoad}
+        />
+      )}
+      {!activeInterpretationId && (
+        <>
+          <label><b>Optionale Zusatzfrage</b></label>
+          <textarea
+            value={additionalQuestion}
+            onChange={(event) => setAdditionalQuestion(event.target.value.slice(0, ADDITIONAL_QUESTION_MAX_LENGTH))}
+            maxLength={ADDITIONAL_QUESTION_MAX_LENGTH}
+            rows={3}
+            placeholder={questionPlaceholder || "Optional: Worauf soll die KI bei der Auswertung besonders eingehen?"}
+            style={{ width: '100%', resize: 'vertical' }}
+          />
+          <div style={{ marginTop: 4, color: '#577', fontSize: 12, textAlign: 'right' }}>{additionalQuestion.length}/{ADDITIONAL_QUESTION_MAX_LENGTH}</div>
+        </>
+      )}
+      {(showBox || activeInterpretationId) ? (
+        <InterpretationThread
+          rounds={rounds}
+          wikiLinks={wikiLinks}
+          wikiLinkComponents={wikiLinkComponents}
+          summaryError={summaryError}
+          summaryErrorStatus={summaryErrorStatus}
+          printRootRef={printRef}
+          onRetry={profile?.is_poweruser && !maxFollowupsReached && submitFollowup ? handleRetryRound : null}
+          retryDisabled={loading}
+          showList={showBox}
+          answerTitle={answerTitle}
+          limitReached={Boolean(activeInterpretationId) && maxFollowupsReached}
+          generation={thread?.generation ?? 0}
+          focusNewestRef={focusNewestRef}
+          composer={activeInterpretationId ? (
+            <ComposerForm
+              value={currentFollowup}
+              onChange={setCurrentFollowup}
+              isPoweruser={profile?.is_poweruser}
+              loading={loading}
+              limitReached={maxFollowupsReached}
+              maxLength={ADDITIONAL_QUESTION_MAX_LENGTH}
+              placeholder="Ihre Frage zur Vertiefung der Auswertung"
+              followupNumber={followupCount + 1}
+              onInterpret={onInterpret}
+              composerError={composerError}
+              showComposerErrorLink={composerErrorLink}
+              showUpsellLink={showUpsellLink}
+              focusNewestRef={focusNewestRef}
+            />
+          ) : null}
+        />
+      ) : null}
+      {(hasPrintableAnswer || activeInterpretationId) ? (
+        <div className="interp-thread-actions" data-testid="interp-thread-actions">
+          {hasPrintableAnswer && (
+            <button
+              type="button"
+              className="interp-pdf-button"
+              title="Druckversion erzeugen"
+              onClick={() => {
+                const subject = selectedPerson || profile
+                const birthDate = subject ? `${subject.birth_day ?? '?'}.${subject.birth_month ?? '?'}.${subject.birth_year ?? '?'}` : ''
+                printInterpretationAsPdf(answerTitle || title, printRef.current, {
+                  personName: selectedPerson?.name || profile?.username || 'Eigenes Profil',
+                  birthDate,
+                  birthCity: subject?.birth_city || '',
+                  birthRegionCode: subject?.birth_region || '',
+                  birthCountryCode: subject?.birth_country || '',
+                  // D-10: Die erste Frage kommt aus Runde 1 des Threads — das Feld
+                  // `additionalQuestion` ist bei aktiver Auswertung ausgeblendet und leer.
+                  additionalQuestion: rounds[0]?.question || '',
+                  // WR-02: Grafik und Chart-Daten nur drucken, wenn der aktuelle Formularstand
+                  // noch zur Antwort-Momentaufnahme passt (Alterspunkte/Transite).
+                  imageUrl: chartMatchesAnswer ? chartImage : null,
+                  // Nur die Referenz: `printInterpretationAsPdf` ruft den Loader erst nach
+                  // `window.open` auf — ein Aufruf hier liefe vor dem Fenster (IN-08).
+                  loadChartData: chartDataEnabled && chartMatchesAnswer ? loadChartDataForPrint : null,
+                  metaRows: pdfMetaRows ?? undefined,
+                })
+              }}
+            >
+              <img src="/x-pdf-32.png" alt="PDF herunterladen" />
+            </button>
+          )}
+          {activeInterpretationId && (
+            <button
+              type="button"
+              className="interp-delete-button"
+              onClick={onDelete || handleDelete}
+              disabled={loading}
+            >
+              Auswertung löschen
+            </button>
+          )}
+        </div>
+      ) : null}
+      {!activeInterpretationId && interpretNotice ? (
+        <p className="combin-interpret-notice" data-testid="combin-interpret-notice">{interpretNotice}</p>
+      ) : null}
+      {!activeInterpretationId && (
+        <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <button
+            onClick={onInterpret}
+            disabled={loading || interpretDisabled}
+          >
+            {loading ? <LoadingSpinner /> : interpretButtonLabel}
+          </button>
+        </div>
+      )}
+    </div>
+  )
+
+  const chartCard = (
+    <div style={{ flex: '1 1 360px', minWidth: 240, maxWidth: 750 }}>
+      <div style={{ border: '1px solid #dde1e7', marginTop: (isNarrow ? 0 : (chartMarginTop ?? -70)), borderRadius: 12, padding: 12, minHeight: chartMinHeight ?? 320, background: '#fff', boxShadow: '0 2px 12px rgba(15,23,42,0.12)' }}>
+        <h3 style={{ marginTop: 0, marginBottom: 12 }}>{chartTitle || `${title} Diagramm`}</h3>
+        {imageLoading && <LoadingSpinner message={chartLoadingMessage} />}
+        {imageError && <ErrorMessage message={imageError} />}
+        {chartImage && !imageLoading && (
+          <div style={{ position: 'relative' }}>
+            <div className="chart-data-stage">
+              {chartDataEnabled ? (
+                <button
+                  type="button"
+                  className="chart-data-toggle"
+                  aria-label={chartDataOpen ? 'Chart-Daten ausblenden' : 'Chart-Daten anzeigen'}
+                  aria-expanded={chartDataOpen}
+                  aria-controls="chart-data-panel"
+                  ref={chartToggleRef}
+                  onClick={toggleChartData}
+                >
+                  {chartImageNode}
+                  <span className="chart-data-chip">ℹ Chart-Daten</span>
+                </button>
+              ) : chartImageNode}
+              {chartChildren}
+            </div>
+            {chartDataEnabled && chartDataOpen && (
+              <div className="chart-data-panel" id="chart-data-panel" ref={chartPanelRef} role="region" aria-label="Chart-Daten">
+                <div className="chart-data-head">
+                  <h4 className="chart-data-title">Chart-Daten</h4>
+                  <button
+                    type="button"
+                    className="chart-data-close"
+                    aria-label="Chart-Daten schließen"
+                    ref={chartCloseRef}
+                    onClick={() => {
+                      closeChartData()
+                      chartToggleRef.current?.focus()
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+                {chartDataLoading && <LoadingSpinner message="Chart-Daten werden geladen" />}
+                {chartDataError && <p className="chart-data-error" role="status">Chart-Daten konnten nicht geladen werden.</p>}
+                {chartDataError && (
+                  <button
+                    type="button"
+                    className="chart-data-retry"
+                    onClick={() => {
+                      retryChartData()
+                      // Der Button fällt sofort aus dem DOM; ohne diesen Sprung landete
+                      // der Fokus auf `body`.
+                      chartCloseRef.current?.focus()
+                    }}
+                  >
+                    Erneut laden
+                  </button>
+                )}
+                {chartDataEmpty && (
+                  <>
+                    <p className="chart-data-empty">Keine Chart-Daten verfügbar.</p>
+                    <p className="chart-data-empty">Für dieses Chart liegen keine Positionen oder Aspekte vor.</p>
+                  </>
+                )}
+                {chartDataGroups.map((group, index) => (
+                  <ChartDataGroup key={`group-${index}`} group={group} showLabel={chartDataGroups.length > 1} />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {!chartImage && !imageLoading && !imageError && (
+          <div style={{ color: '#577' }}>{chartFallbackMessage}</div>
+        )}
+      </div>
+    </div>
+  )
+
+  const chartCardChartFirst = (
+    <div className="combin-chart-card">
+      <h3 className="combin-chart-heading" ref={chartHeadingRef ?? undefined} tabIndex={-1}>
+        {chartTitle || `${title} Diagramm`}
+      </h3>
+      {imageLoading && !chartImage && (
+        <div className="combin-chart-placeholder">
+          <LoadingSpinner message={chartLoadingMessage} />
+        </div>
+      )}
+      {chartImage && !imageError && !chartErrorNode && (
+        <div className="combin-chart-stage">
+          <div className="chart-data-stage">
+            {chartDataEnabled ? (
+              <button
+                type="button"
+                className="chart-data-toggle"
+                aria-label={chartDataOpen ? 'Chart-Daten ausblenden' : 'Chart-Daten anzeigen'}
+                aria-expanded={chartDataOpen}
+                aria-controls="chart-data-panel"
+                ref={chartToggleRef}
+                onClick={toggleChartData}
+              >
+                {chartImageNodeChartFirst}
+                <span className="chart-data-chip">ℹ Chart-Daten</span>
+              </button>
+            ) : chartImageNodeChartFirst}
+            {chartChildren}
+          </div>
+          {showReloadBadge && (
+            <div className="combin-reload-badge" aria-hidden="true">
+              <span className="combin-reload-badge-inner">
+                <LoadingSpinner message="Grafik wird aktualisiert" />
+              </span>
+            </div>
+          )}
+          {chartDataEnabled && chartDataOpen && chartDataPanelChartFirst}
+        </div>
+      )}
+      {(imageError || chartErrorNode) && (chartErrorNode ?? <ErrorMessage message={imageError} />)}
+      {!chartImage && !imageLoading && !imageError && !chartErrorNode && (
+        chartEmptyContent ?? <div style={{ color: '#577' }}>{chartFallbackMessage}</div>
+      )}
+      {chartBelow}
+    </div>
+  )
+
+  if (layoutVariant === 'chartFirst') {
+    return (
+      <div>
+        {!hidePersonSelector && <PersonSelector helperText="Lade eine gespeicherte Person in das Formular" />}
+        <div className="combin-layout">
+          <div className="combin-controls">{children}</div>
+          <div className="combin-chart">{chartCardChartFirst}</div>
+          <div className="combin-form">{formBlock}</div>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div>
       {!hidePersonSelector && <PersonSelector helperText="Lade eine gespeicherte Person in das Formular" />}
       {children}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 32, alignItems: 'flex-start' }}>
-        <div className="container-400pt" style={{ flex: '1 1 360px', minWidth: 240 }}>
-          <div style={{ marginTop: 8, marginBottom: 8, display: 'none' }}>
-            <label>Datum & Uhrzeit</label>
-            <Flatpickr
-              value={datetimeLocal}
-              options={createPickerOptions()}
-              onChange={(dates) => {
-                const date = dates && dates[0]
-                if (!date) return
-                const y = date.getFullYear(); const m = date.getMonth() + 1; const d = date.getDate()
-                const hh = date.getHours(); const mm = date.getMinutes(); const ss = date.getSeconds()
-                setYear(y); setMonth(m); setDay(d); setHour(hh); setMinute(mm); setSecond(ss)
-                setDatetimeLocal(formatDateTimeValue(y, m, d, hh, mm, ss))
-              }}
-            />
-          </div>
-          {state.showAdvanced && (
-            <>
-              <label>Timezone</label>
-              <input className="tz-input" value={timezone} onChange={e => setTimezone(e.target.value)} />
-              <label>Latitude</label>
-              <input value={latitude} onChange={e => setLatitude(e.target.value)} />
-              <label>Longitude</label>
-              <input value={longitude} onChange={e => setLongitude(e.target.value)} />
-            </>
-          )}
-          {profile?.id && (
-            <InterpretationHistoryDropdown
-              contextType={historyContextType}
-              userPersonsId={historyUserPersonsId ?? selectedPerson?.id ?? null}
-              refreshToken={activeInterpretationId || dropdownRefreshToken}
-              selectedInterpretationId={activeInterpretationId}
-              yearOnly={chartHistoryYearOnly}
-              locked={loading}
-              onClear={() => {
-                thread.reset()
-                setActiveInterpretationId(null)
-                setShowSummary(false)
-                setAdditionalQuestion('')
-                setCurrentFollowup('')
-              }}
-              onLoad={onHistoryLoad || defaultHistoryLoad}
-            />
-          )}
-          {!activeInterpretationId && (
-            <>
-              <label><b>Optionale Zusatzfrage</b></label>
-              <textarea
-                value={additionalQuestion}
-                onChange={(event) => setAdditionalQuestion(event.target.value.slice(0, ADDITIONAL_QUESTION_MAX_LENGTH))}
-                maxLength={ADDITIONAL_QUESTION_MAX_LENGTH}
-                rows={3}
-                placeholder={questionPlaceholder || "Optional: Worauf soll die KI bei der Auswertung besonders eingehen?"}
-                style={{ width: '100%', resize: 'vertical' }}
-              />
-              <div style={{ marginTop: 4, color: '#577', fontSize: 12, textAlign: 'right' }}>{additionalQuestion.length}/{ADDITIONAL_QUESTION_MAX_LENGTH}</div>
-            </>
-          )}
-          {(showBox || activeInterpretationId) ? (
-            <InterpretationThread
-              rounds={rounds}
-              wikiLinks={wikiLinks}
-              wikiLinkComponents={wikiLinkComponents}
-              summaryError={summaryError}
-              summaryErrorStatus={summaryErrorStatus}
-              printRootRef={printRef}
-              onRetry={profile?.is_poweruser && !maxFollowupsReached && submitFollowup ? handleRetryRound : null}
-              retryDisabled={loading}
-              showList={showBox}
-              limitReached={Boolean(activeInterpretationId) && maxFollowupsReached}
-              generation={thread?.generation ?? 0}
-              focusNewestRef={focusNewestRef}
-              composer={activeInterpretationId ? (
-                <ComposerForm
-                  value={currentFollowup}
-                  onChange={setCurrentFollowup}
-                  isPoweruser={profile?.is_poweruser}
-                  loading={loading}
-                  limitReached={maxFollowupsReached}
-                  maxLength={ADDITIONAL_QUESTION_MAX_LENGTH}
-                  placeholder="Ihre Frage zur Vertiefung der Auswertung"
-                  followupNumber={followupCount + 1}
-                  onInterpret={onInterpret}
-                  composerError={composerError}
-                  showComposerErrorLink={composerErrorLink}
-                  showUpsellLink={showUpsellLink}
-                  focusNewestRef={focusNewestRef}
-                />
-              ) : null}
-            />
-          ) : null}
-          {(hasPrintableAnswer || activeInterpretationId) ? (
-            <div className="interp-thread-actions" data-testid="interp-thread-actions">
-              {hasPrintableAnswer && (
-                <button
-                  type="button"
-                  className="interp-pdf-button"
-                  title="Druckversion erzeugen"
-                  onClick={() => {
-                    const subject = selectedPerson || profile
-                    const birthDate = subject ? `${subject.birth_day ?? '?'}.${subject.birth_month ?? '?'}.${subject.birth_year ?? '?'}` : ''
-                    printInterpretationAsPdf(title, printRef.current, {
-                      personName: selectedPerson?.name || profile?.username || 'Eigenes Profil',
-                      birthDate,
-                      birthCity: subject?.birth_city || '',
-                      birthRegionCode: subject?.birth_region || '',
-                      birthCountryCode: subject?.birth_country || '',
-                      // D-10: Die erste Frage kommt aus Runde 1 des Threads — das Feld
-                      // `additionalQuestion` ist bei aktiver Auswertung ausgeblendet und leer.
-                      additionalQuestion: rounds[0]?.question || '',
-                      imageUrl: chartImage,
-                      // Nur die Referenz: `printInterpretationAsPdf` ruft den Loader erst nach
-                      // `window.open` auf — ein Aufruf hier liefe vor dem Fenster (IN-08).
-                      loadChartData: chartDataEnabled ? loadChartDataForPrint : null,
-                    })
-                  }}
-                >
-                  <img src="/x-pdf-32.png" alt="PDF herunterladen" />
-                </button>
-              )}
-              {activeInterpretationId && (
-                <button
-                  type="button"
-                  className="interp-delete-button"
-                  onClick={onDelete || handleDelete}
-                  disabled={loading}
-                >
-                  Auswertung löschen
-                </button>
-              )}
-            </div>
-          ) : null}
-          {!activeInterpretationId && (
-            <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-              <button
-                onClick={onInterpret}
-                disabled={loading || interpretDisabled}
-              >
-                {loading ? <LoadingSpinner /> : interpretButtonLabel}
-              </button>
-            </div>
-          )}
-        </div>
-        <div style={{ flex: '1 1 360px', minWidth: 240, maxWidth: 750 }}>
-          <div style={{ border: '1px solid #dde1e7', marginTop: (isNarrow ? 0 : (chartMarginTop ?? -70)), borderRadius: 12, padding: 12, minHeight: chartMinHeight ?? 320, background: '#fff', boxShadow: '0 2px 12px rgba(15,23,42,0.12)' }}>
-            <h3 style={{ marginTop: 0, marginBottom: 12 }}>{chartTitle || `${title} Diagramm`}</h3>
-            {imageLoading && <LoadingSpinner message={chartLoadingMessage} />}
-            {imageError && <ErrorMessage message={imageError} />}
-            {chartImage && !imageLoading && (
-              <div style={{ position: 'relative' }}>
-                <div className="chart-data-stage">
-                  {chartDataEnabled ? (
-                    <button
-                      type="button"
-                      className="chart-data-toggle"
-                      aria-label={chartDataOpen ? 'Chart-Daten ausblenden' : 'Chart-Daten anzeigen'}
-                      aria-expanded={chartDataOpen}
-                      aria-controls="chart-data-panel"
-                      ref={chartToggleRef}
-                      onClick={toggleChartData}
-                    >
-                      {chartImageNode}
-                      <span className="chart-data-chip">ℹ Chart-Daten</span>
-                    </button>
-                  ) : chartImageNode}
-                  {chartChildren}
-                </div>
-                {chartDataEnabled && chartDataOpen && (
-                  <div className="chart-data-panel" id="chart-data-panel" ref={chartPanelRef} role="region" aria-label="Chart-Daten">
-                    <div className="chart-data-head">
-                      <h4 className="chart-data-title">Chart-Daten</h4>
-                      <button
-                        type="button"
-                        className="chart-data-close"
-                        aria-label="Chart-Daten schließen"
-                        ref={chartCloseRef}
-                        onClick={() => {
-                          closeChartData()
-                          chartToggleRef.current?.focus()
-                        }}
-                      >
-                        ×
-                      </button>
-                    </div>
-                    {chartDataLoading && <LoadingSpinner message="Chart-Daten werden geladen" />}
-                    {chartDataError && <p className="chart-data-error" role="status">Chart-Daten konnten nicht geladen werden.</p>}
-                    {chartDataError && (
-                      <button
-                        type="button"
-                        className="chart-data-retry"
-                        onClick={() => {
-                          retryChartData()
-                          // Der Button fällt sofort aus dem DOM; ohne diesen Sprung landete
-                          // der Fokus auf `body`.
-                          chartCloseRef.current?.focus()
-                        }}
-                      >
-                        Erneut laden
-                      </button>
-                    )}
-                    {chartDataEmpty && (
-                      <>
-                        <p className="chart-data-empty">Keine Chart-Daten verfügbar.</p>
-                        <p className="chart-data-empty">Für dieses Chart liegen keine Positionen oder Aspekte vor.</p>
-                      </>
-                    )}
-                    {chartDataGroups.map((group, index) => (
-                      <ChartDataGroup key={`group-${index}`} group={group} showLabel={chartDataGroups.length > 1} />
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-            {!chartImage && !imageLoading && !imageError && (
-              <div style={{ color: '#577' }}>{chartFallbackMessage}</div>
-            )}
-          </div>
-        </div>
+        {formBlock}
+        {chartCard}
       </div>
     </div>
   )

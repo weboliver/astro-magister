@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 import re
 from typing import Literal, Optional
 
@@ -39,6 +40,7 @@ from app.db.models.wiki import Entry as WikiEntry
 from app.db.session import get_session
 
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=['wiki'])
 public_router = router  # kept for compatibility; all wiki routes are now public
 
@@ -851,7 +853,8 @@ def refresh_all_slugs():
         return {'updated': len(rows)}
     except Exception as exc:
         session.rollback()
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        logger.exception('Slugs konnten nicht aktualisiert werden')
+        raise HTTPException(status_code=500, detail='Die Slugs konnten nicht aktualisiert werden.') from exc
     finally:
         session.close()
 
@@ -974,7 +977,7 @@ def cover_preview_route(
     bg_key = wiki_covers.bg_key_for_hex(bg)
     fg_key = wiki_covers.fg_key_for_hex(fg)
     if (
-        glyph not in wiki_covers.GLYPHS
+        not wiki_covers.is_cover_key(glyph)
         or bg_key is None
         or fg_key is None
         or not wiki_covers.is_allowed_pair(bg_key, fg_key)
@@ -996,7 +999,13 @@ def cover_suggestion_route(
     name: str = Query(default=''),
     category_id: int | None = Query(default=None),
 ):
-    """Deterministic glyph suggestion from title and category — admin only (IMG-07, D-04).
+    """Deterministic cover suggestion from title and category — admin only (IMG-07, D-04).
+
+    The chain is ``suggest_cover`` (COVR-06/D-06, Phase 70): an aspect in the title
+    wins over a glyph in the title, then aspect/glyph in the category name, then
+    house hits — titles without an aspect keep their previous suggestion. Only this
+    single-entry route uses the aspect-aware chain; the bulk path stays on
+    ``suggest_glyph`` and never assigns aspect covers (D-13).
 
     Args:
         name: Entry title the editor currently shows.
@@ -1010,10 +1019,10 @@ def cover_suggestion_route(
         category = wiki_service.get_category(category_id)
         category_name = category['category_name'] if category else None
 
-    glyph = wiki_covers.suggest_glyph(name, category_name)
+    glyph = wiki_covers.suggest_cover(name, category_name)
     return {
         'glyph': glyph,
-        'name': wiki_covers.GLYPHS[glyph]['name'] if glyph else None,
+        'name': wiki_covers.cover_name_for(glyph),
     }
 
 
@@ -1029,7 +1038,8 @@ def cover_bulk_apply_route(payload: CoverBulkApplyIn):
         payload: CoverBulkApplyIn with the category id.
 
     Returns:
-        Dict with ``checked``, ``updated``, ``skipped``, ``remaining`` and ``stamp``.
+        Dict with ``checked``, ``updated``, ``skipped``, ``remaining``, ``stamp``
+        and ``render_version`` (WR-01).
 
     Raises:
         HTTPException: 404 for an unknown category, 500 through the shared write-error path.
@@ -1040,7 +1050,11 @@ def cover_bulk_apply_route(payload: CoverBulkApplyIn):
         raise HTTPException(status_code=404, detail='Category not found') from exc
     except Exception as exc:
         _handle_write_error(exc)
-    return {**result, 'stamp': wiki_service.content_stamp()}
+    return {
+        **result,
+        'stamp': wiki_service.content_stamp(),
+        'render_version': wiki_covers.COVER_RENDER_VERSION,
+    }
 
 
 @router.put('/wiki/home-order', dependencies=[Depends(require_admin_user)])
@@ -1064,7 +1078,11 @@ def set_home_order_route(payload: HomeOrderIn):
         updated = wiki_service.set_home_order(payload.order)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail='Ungültige Reihenfolge') from exc
-    return {'updated': updated, 'stamp': wiki_service.content_stamp()}
+    return {
+        'updated': updated,
+        'stamp': wiki_service.content_stamp(),
+        'render_version': wiki_covers.COVER_RENDER_VERSION,
+    }
 
 
 @router.get('/wiki/content-stamp', dependencies=[Depends(require_admin_user)])
@@ -1072,9 +1090,15 @@ def content_stamp_route():
     """Change stamp for the CMS rebuild hint (D-12) — admin only.
 
     Returns:
-        Dict with ``stamp`` as an ISO-8601 string, or ``None`` while no entry exists.
+        Dict with ``stamp`` as an ISO-8601 string (or ``None`` while no entry
+        exists) and ``render_version`` (WR-01): a renderer bump changes every
+        cover URL without moving ``stamp``, so the client compares both values
+        and the hint fires after an update even with unchanged content.
     """
-    return {'stamp': wiki_service.content_stamp()}
+    return {
+        'stamp': wiki_service.content_stamp(),
+        'render_version': wiki_covers.COVER_RENDER_VERSION,
+    }
 
 
 @router.post('/wiki/build', dependencies=[Depends(require_admin_user)])
@@ -1101,6 +1125,7 @@ def trigger_astro_build():
     except urllib.error.HTTPError as exc:
         raise HTTPException(status_code=502, detail=_builder_error_detail(exc)) from exc
     except TimeoutError as exc:
+        logger.exception('Wiki-Build: Builder antwortete nicht rechtzeitig')
         raise HTTPException(status_code=504, detail='Wiki build timed out') from exc
     except urllib.error.URLError as e:
         # urllib wraps a *connect* timeout in URLError(reason=socket.timeout) instead of
@@ -1108,10 +1133,13 @@ def trigger_astro_build():
         # this check a reachable-but-slow builder is reported as "unreachable" (503) and
         # the operator is sent to the wrong place: 504 = too slow, 503 = not there.
         if isinstance(e.reason, TimeoutError):
+            logger.exception('Wiki-Build: Builder antwortete nicht rechtzeitig')
             raise HTTPException(status_code=504, detail='Wiki build timed out') from e
-        raise HTTPException(status_code=503, detail=f'Build server unreachable: {e}')
+        logger.exception('Wiki-Build: Builder ist nicht erreichbar')
+        raise HTTPException(status_code=503, detail='Der Build-Server ist nicht erreichbar.')
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.exception('Wiki-Build konnte nicht ausgelöst werden')
+        raise HTTPException(status_code=500, detail='Der Wiki-Build konnte nicht ausgelöst werden.') from exc
 
 
 # Builder: up to 120 s `npm ci` + 120 s build (docker/wiki-build-server.js), plus margin;
@@ -1120,7 +1148,7 @@ BUILD_REQUEST_TIMEOUT = 260
 
 
 def _builder_error_detail(exc) -> str:
-    """Error text from the builder's JSON body, falling back to the HTTP status line."""
+    """Fester deutscher Fehlertext; die Builder-Einzelheiten stehen nur im Log."""
     import json
     try:
         body = json.loads(exc.read() or b'{}')
@@ -1128,5 +1156,7 @@ def _builder_error_detail(exc) -> str:
         body = {}
     error = body.get('error') if isinstance(body, dict) else None
     if isinstance(error, str) and error.strip():
-        return f'Wiki build failed: {error.strip()}'
-    return f'Wiki build failed: HTTP {exc.code}'
+        logger.error('Wiki-Build fehlgeschlagen (HTTP %s): %s', exc.code, error.strip())
+    else:
+        logger.error('Wiki-Build fehlgeschlagen (HTTP %s)', exc.code)
+    return 'Der Wiki-Build ist fehlgeschlagen.'

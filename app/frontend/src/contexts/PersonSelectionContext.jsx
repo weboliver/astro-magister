@@ -27,17 +27,21 @@ export function PersonSelectionProvider({ children }){
     return Number.isNaN(parsed) ? null : parsed
   })
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState(false)
   const hasAuthenticatedRef = useRef(false)
 
   const loadPersons = useCallback(async () => {
     setLoading(true)
+    setLoadError(false)
     try{
       const resp = await get('/auth/persons')
       if (!resp.ok){
+        setLoadError(true)
         setPersons([])
         return
       }
       const list = await resp.json()
+      setLoadError(false)
       setPersons(list)
       setSelectedPersonId(prev => {
         if (prev === null) return prev
@@ -50,6 +54,7 @@ export function PersonSelectionProvider({ children }){
         return prev
       })
     }catch(_){
+      setLoadError(true)
       setPersons([])
     }finally{
       setLoading(false)
@@ -94,6 +99,7 @@ export function PersonSelectionProvider({ children }){
       selectedPersonId,
       selectPersonId: storeSelection,
       loading,
+      loadError,
       refreshPersons: loadPersons,
     }}>
       {children}

@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pathlib import Path
 from app.services.ephemeris import julday, fixstar, setpath, clear_calc_cache
@@ -5,6 +7,7 @@ from app.schemas.datetime_models import DateTimeRequest, FixstarResponse
 from app import config as app_config
 from app.routers.auth import require_authenticated_user
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["fixed-stars"], dependencies=[Depends(require_authenticated_user)])
 
 # G-50-01: the pysw calculation cache is keyed on (jd, planet, epheflag) and knows nothing
@@ -47,7 +50,8 @@ def get_fixstar(
             raise HTTPException(status_code=400, detail=f"Invalid response from fixstar calculation")
         flags, star_normalized, coords, error = result
         if error:
-            raise HTTPException(status_code=400, detail=f"Star calculation error: {error}")
+            logger.error("Fixstern-Berechnung fehlgeschlagen: %s", error)
+            raise HTTPException(status_code=400, detail="Der Stern konnte nicht berechnet werden.")
         if flags < 0:
             raise HTTPException(status_code=400, detail=f"Star not found: {star_name}")
         lon, lat, dist, speed_lon, speed_lat, speed_dist = coords
@@ -66,4 +70,5 @@ def get_fixstar(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error calculating fixed star position: {str(e)}")
+        logger.exception("Fixsternposition konnte nicht berechnet werden")
+        raise HTTPException(status_code=400, detail="Der Stern konnte nicht berechnet werden.")

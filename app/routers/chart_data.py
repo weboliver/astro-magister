@@ -7,7 +7,7 @@ Rechenweg, keine KI, kein Rate-Limit: dieses Modul importiert bewusst weder
 `get_chat_provider` noch `check_ai_rate_limit` noch `interpretation_store` (D-15).
 
 Der Pfadparameter ist ein `Literal`; unbekannte Chart-Arten weist FastAPI mit 422 ab. Alle
-sechs Chart-Arten haben einen Adapter, ein `Literal`-Wert ohne Eintrag in `_BUILDERS`
+sieben Chart-Arten haben einen Adapter, ein `Literal`-Wert ohne Eintrag in `_BUILDERS`
 antwortet mit 404. Ein dynamischer Attribut-Lookup über den Modulnamen findet nicht statt
 (T-43.1-03).
 """
@@ -19,11 +19,17 @@ from pydantic import ValidationError
 
 from app.db.session import get_session
 from app.routers.auth import _get_user_from_request, require_authenticated_user
+from app.routers.combin_transits import (
+    _build_combin_transit_bundle,
+    _load_combin_inputs,
+    combin_block,
+)
 from app.routers.horoscope import _build_horoscope_response_data
 from app.routers.nodes import _calculate_nodes_response
 from app.routers.solar import _build_solar_return_response
 from app.routers.synastry import _calculate_synastry_response, _lookup_person_birth_data
 from app.routers.transits import _build_transits_bundle
+from app.schemas.combin_transits import CombinTransitRequest
 from app.schemas.datetime_models import DateTimeRequest, SolarReturnRequest, SynastryRequest
 from app.schemas.transits import TransitRequest
 from app.services.ephemeris import calc_ut_with_speed, houses
@@ -43,6 +49,7 @@ ChartType = Literal[
     "transits",
     "solar_return",
     "age_points",
+    "combin_transits",
 ]
 
 router = APIRouter(tags=["chart-data"], dependencies=[Depends(require_authenticated_user)])
@@ -443,6 +450,39 @@ def _adapter_transits(model, request):
     }
 
 
+def _adapter_combin_transits(model, request):
+    """Adapter für `combin_transits`: gemeinsamer Lader und Bundle, Block neben groups.
+
+    `user_id` kommt aus der Session, damit der Lader die Eigentümerbindung beider
+    Personen prüft (T-67-16). Gruppen heißen „Combin“ und „Transit“; Aspekte stehen
+    nur in der Transit-Gruppe, und der `combin`-Block entspricht `meta.combin` des
+    Streams (D-04).
+    """
+    user = _get_user_from_request(request)
+    user_id = user['id'] if user else None
+    inputs = _load_combin_inputs(model, user_id)
+    bundle = _build_combin_transit_bundle(inputs, request.app)
+
+    return {
+        'chart_type': 'combin_transits',
+        'groups': [
+            _group(
+                'Combin',
+                _planet_rows_from_entries(bundle.combin_entries, bundle.combin.jd_combin),
+                [],
+                _house_rows(bundle.combin_houses),
+            ),
+            _group(
+                'Transit',
+                _planet_rows_from_entries(bundle.transit_entries, bundle.jd_transit),
+                _transit_aspect_rows(bundle.aspects),
+                _house_rows(bundle.transit_houses),
+            ),
+        ],
+        'combin': combin_block(bundle),
+    }
+
+
 def _adapter_age_points(model, request):
     """Adapter für `age_points`: derselbe Transit-Datenweg, Label „Alterspunkt" (D-17)."""
     return {
@@ -476,6 +516,7 @@ _BUILDERS = {
     'transits': (TransitRequest, _adapter_transits),
     'solar_return': (SolarReturnRequest, _adapter_solar_return),
     'age_points': (TransitRequest, _adapter_age_points),
+    'combin_transits': (CombinTransitRequest, _adapter_combin_transits),
 }
 
 

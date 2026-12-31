@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { MarkdownRenderer } from './MarkdownRenderer'
 import { ErrorMessage } from './ErrorMessage'
 import { PoweruserNoticeLink } from './PoweruserNotice'
-import { STREAM_TEXT, COMPOSER_TEXT } from '../utils/streamErrors'
+import { STREAM_TEXT, COMPOSER_TEXT, THINKING_LONG_HINT_MS } from '../utils/streamErrors'
+import { stripLeadingH1 } from '../utils/interpretationTitle'
 
 /** „Unten" heißt ≤ 48 px vom Ende (D-08) — die einzige Definition, im Listener wie im Effekt. */
 const AT_BOTTOM_SLACK = 48
@@ -57,6 +58,9 @@ function statusOf(round) {
  * @param {React.ReactNode} [props.composer] - Composer-Fuß der Karte; liegt außerhalb der Druckwurzel
  * @param {boolean} [props.showList] - Rendert die Druckwurzel mit der Scrollfläche; ohne Liste
  *   bleibt nur der Composer in der Karte (`interp-thread-card--composer-only`)
+ * @param {string} [props.answerTitle] - Deterministischer Auswertungstitel (68.1 D-07): erscheint
+ *   als feste Kopfzeile (`h2.interp-thread-heading`) vor der Druckwurzel, also außerhalb von
+ *   Scrollfläche und PDF-Klon; wird von React als Textknoten escaped
  * @param {boolean} [props.limitReached] - 10er-Grenze erreicht; rendert unter der Rundenliste
  *   die terminale, druckfreie Limit-Zeile aus der Composer-Konstante (D-19)
  * @param {number} [props.generation] - Kontextwechsel-Signal aus `useInterpretationThread`
@@ -77,6 +81,7 @@ export default function InterpretationThread({
   retryDisabled = false,
   composer = null,
   showList = true,
+  answerTitle = '',
   limitReached = false,
   generation = 0,
   focusNewestRef = null,
@@ -127,6 +132,9 @@ export default function InterpretationThread({
   // ausschließlich dem Übergangs-Effekt und wird mit dem Sprung-Verlauf nicht geteilt.
   const [announcement, setAnnouncement] = useState('')
   const prevStatusRef = useRef(new Map())
+  // Dauer-Satz der Wartezeile (70.1 D-10): einmaliges Timeout auf der neuesten denkenden
+  // Pending-Runde — kein Intervall, kein Zähler, keine Ansage in der Live-Region (D-12).
+  const [showThinkingLongHint, setShowThinkingLongHint] = useState(false)
 
   // Callback-Ref statt `[]`-Effekt: die Scrollfläche rendert nur bei `showList`. Im Zustand
   // „aktive Session ohne Runden" ist sie noch nicht im DOM und entsteht erst mit der ersten
@@ -265,6 +273,22 @@ export default function InterpretationThread({
     return status === 'pending' || status === 'streaming'
   })
 
+  // Dauer-Satz (70.1 D-10): reagiert nur auf die neueste Runde, solange sie `pending`
+  // und `thinking` ist. Jede Änderung von Denk-Flag, Antworttext oder Status läuft über
+  // diesen Effekt — Cleanup löscht Timer und State, sodass der Satz verschwindet, sobald
+  // der erste Text kommt oder die Runde endet.
+  const thinkingPendingKey =
+    newest && newestStatus === 'pending' && newest.thinking === true ? newest.n : null
+  useEffect(() => {
+    if (thinkingPendingKey === null) {
+      setShowThinkingLongHint(false)
+      return undefined
+    }
+    setShowThinkingLongHint(false)
+    const timer = setTimeout(() => setShowThinkingLongHint(true), THINKING_LONG_HINT_MS)
+    return () => clearTimeout(timer)
+  }, [thinkingPendingKey, newestStatus, newest?.answer, newest?.thinking])
+
   useEffect(() => {
     const latest = list.length > 0 ? list[list.length - 1] : null
     const next = new Map()
@@ -329,6 +353,12 @@ export default function InterpretationThread({
 
   return (
     <div className={cardClassName} data-testid="interp-thread-card">
+      {/* Kopfzeile (68.1 D-07): erstes Kind der Karte, vor der Druckwurzel — bleibt beim Scrollen
+          sichtbar (liegt außerhalb von `.interp-thread-scroll`) und gelangt nicht in den PDF-Klon
+          (liegt außerhalb von `.interp-thread-print-root`). React escaped `{answerTitle}`. */}
+      {answerTitle ? (
+        <h2 className="interp-thread-heading" data-testid="interp-thread-title">{answerTitle}</h2>
+      ) : null}
       {showList ? (
         <div className="interp-thread-print-root" ref={printRootRef} data-testid="interp-thread-print-root">
           <div
@@ -355,6 +385,10 @@ export default function InterpretationThread({
           {list.map((round, index) => {
             const question = round.question || ''
             const answer = round.answer || ''
+            // 68.1 D-09: Alte Erstantworten können mit einer Ebene-1-Überschrift beginnen; nur
+            // die lokale Anzeige-Kopie entfernt sie (Bildschirm und PDF-Klon über innerHTML).
+            // `round.answer`/`cachedSummary` bleiben unverändert, Zusatzfragen ungestrippt.
+            const visibleAnswer = round.kind === 'initial' ? stripLeadingH1(answer) : answer
             const status = statusOf(round)
             return (
               <li
@@ -377,14 +411,18 @@ export default function InterpretationThread({
                 ) : null}
                 <div className="interp-round-answer" data-testid="interp-round-answer">
                   <span className="app-visually-hidden">Antwort: </span>
-                  {answer.length > 0 ? (
+                  {visibleAnswer.length > 0 ? (
                     <MarkdownRenderer wikiLinks={wikiLinks} components={wikiLinkComponents}>
-                      {answer}
+                      {visibleAnswer}
                     </MarkdownRenderer>
                   ) : null}
                   {answer.length === 0 && status === 'pending' ? (
                     <p className="interp-round-pending" data-testid="interp-round-pending">
                       {round.kind === 'initial' ? STREAM_TEXT.pendingInitial : STREAM_TEXT.pendingFollowup}
+                      {round.thinking ? STREAM_TEXT.thinkingSuffix : ''}
+                      {round.thinking && showThinkingLongHint && index === list.length - 1
+                        ? ` ${STREAM_TEXT.thinkingLongHint}`
+                        : ''}
                     </p>
                   ) : null}
                   {answer.length === 0 && status === 'done' ? (

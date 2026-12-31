@@ -328,16 +328,19 @@ def make_cache_key(
 def cache_get(backend: CacheBackend, key: str) -> Optional[str]:
     """Retrieve cached response from the given backend.
 
+    Alte oder fremd geschriebene Blank-Werte (Leerstring, nur Whitespace, kein `str`)
+    gelten als Miss: der nächste Aufruf geht wieder zum Anbieter (STRM-02, D-06).
+
     Args:
         backend: Cache backend instance.
         key: Cache key.
 
     Returns:
-        Cached text or None if not found.
+        Cached text or None if not found or not usable.
     """
     try:
         value = backend.get(key)
-        if value is None:
+        if value is None or not isinstance(value, str) or not value.strip():
             return None
         return value
     except Exception:
@@ -348,11 +351,18 @@ def cache_get(backend: CacheBackend, key: str) -> Optional[str]:
 def cache_set(backend: CacheBackend, key: str, text: str) -> None:
     """Store text in the given backend.
 
+    Leere, nur aus Whitespace bestehende und Nicht-`str`-Texte werden vor
+    ``backend.set`` abgelehnt — ein zentrales Schutznetz für alle Provider
+    (STRM-02, D-06).
+
     Args:
         backend: Cache backend instance.
         key: Cache key.
         text: Text to cache.
     """
+    if not isinstance(text, str) or not text.strip():
+        logger.debug("Cache set: leerer/Whitespace-Text abgelehnt")
+        return
     try:
         backend.set(key, text)
     except Exception:

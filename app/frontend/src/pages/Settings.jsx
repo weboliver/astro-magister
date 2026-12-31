@@ -917,6 +917,9 @@ export default function Settings(){
                 <select style={selectControlStyle} value={profile.role_id ?? 1} onChange={e=>setField('role_id', normalizeRoleId(e.target.value))} disabled={!canManageRoleFields}>
                   {roles.map(role => <option key={role.role_id} value={role.role_id}>{getRoleLabel(role)}</option>)}
                 </select>
+                {roleNameById.get(profile.role_id ?? 1) === 'Experte' && (
+                  <div style={{fontSize:12, color:'#555', marginTop:2}}>Hinweis: Auswertungen dauern länger. Kann im Expertenmodus bis zu einer Minute dauern.</div>
+                )}
               </div>
               <h3 style={{marginTop:0, marginBottom:0}}>Wohnort (Ort für Transite)</h3>
               <div style={fieldWrapperStyle}>
@@ -1050,6 +1053,9 @@ export default function Settings(){
                       <select id="person-role" style={selectControlStyle} value={personForm.role_id ?? 1} onChange={e=>setPersonField('role_id', normalizeRoleId(e.target.value))} disabled={!canManageRoleFields}>
                         {roles.map(role => <option key={role.role_id} value={role.role_id}>{getRoleLabel(role)}</option>)}
                       </select>
+                      {roleNameById.get(personForm.role_id ?? 1) === 'Experte' && (
+                        <div style={{fontSize:12, color:'#555', marginTop:2}}>Hinweis: Auswertungen dauern länger. Kann im Expertenmodus bis zu einer Minute dauern.</div>
+                      )}
                     </div>
                     <div style={fieldWrapperStyle}>
                       <label htmlFor="person-name" style={labelStyle}>Name</label>

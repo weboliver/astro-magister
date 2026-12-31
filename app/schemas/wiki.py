@@ -109,7 +109,7 @@ class _CoverSelectionInput(BaseModel):
     def glyph_must_be_whitelisted(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
             return value
-        if value not in wiki_covers.GLYPHS:
+        if not wiki_covers.is_cover_key(value):
             raise ValueError(f'unknown cover glyph: {value!r}')
         return value
 

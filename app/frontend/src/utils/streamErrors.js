@@ -20,6 +20,12 @@ export const ERROR_KIND = {
 export const STREAM_TEXT = {
   pendingInitial: 'Analyse wird erstellt ...',
   pendingFollowup: 'Antwort wird erstellt ...',
+  // Denk-Status (70.1 D-08/D-10): nur angehängt, Basistexte bleiben unverändert. Der
+  // Dauer-Satz wurde in Plan 06 aus den gemessenen Dauern der gewählten Varianten
+  // abgeleitet (max. 38,0 s gesamt / 30,928 s bis zum ersten Text — unter einer
+  // Minute) und deshalb unverändert übernommen (70.1-COMPARE-RESULT.md).
+  thinkingSuffix: ' (denkt nach)',
+  thinkingLongHint: 'Das kann bis zu einer Minute dauern.',
   titleError: 'Antwort fehlgeschlagen',
   titleAborted: 'Antwort abgebrochen',
   retry: 'Erneut senden',
@@ -36,6 +42,9 @@ export const STREAM_TEXT = {
   standard4xx: (status) => `Die Anfrage wurde nicht angenommen (Status ${status}).`,
   loadFailed: 'Analyse konnte nicht geladen werden',
 }
+
+/** Nach dieser Dauer (ms) Denkens erscheint der Dauer-Satz in der Wartezeile (70.1 D-10). */
+export const THINKING_LONG_HINT_MS = 20000
 
 /** Wortlaute des Composer-Fußes (D-01, D-04, D-17): eine Quelle für UI und Spec. */
 export const COMPOSER_TEXT = {

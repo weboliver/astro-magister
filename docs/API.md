@@ -117,7 +117,7 @@ fresh database from `ADMIN_PASSWORD` (`_bootstrap_admin()` in `app/services/db_i
 | Method | Path | Description | Auth |
 |--------|------|-------------|------|
 | GET | `/` | API name/version info | No |
-| GET | `/health` | Health check: `status` (`ok`/`degraded`), `timestamp`, `font_accessible: true` (only when the font is readable), and `warnings[]` when degraded — a missing `Astro-Nex.ttf` font or admin-bootstrap problems from the bootstrap report (e.g. the stable code `bootstrap_admin_failed`) | No |
+| GET | `/health` | Health check: `status` (`ok`/`degraded`), `timestamp`, `version` (the `APP_VERSION` from `app/version.py`, currently `"1.4"`), `font_accessible: true` (only when the font is readable), and `warnings[]` when degraded — a missing `Astro-Nex.ttf` font or admin-bootstrap problems from the bootstrap report (e.g. the stable code `bootstrap_admin_failed`) | No |
 | GET | `/sitemap.xml` | XML sitemap for SEO (wiki entries + static pages) | No |
 
 ### Authentication & accounts (`app/routers/auth.py`, `app/routers/persons.py`)
@@ -231,7 +231,17 @@ No AI call and no second calculation path.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/chart-data/{chart_type}` | Chart data as `{ chart_type, groups[] }`. `chart_type` is one of `horoscope`, `nodes`, `synastry`, `transits`, `solar_return`, `age_points`; the body is the request model of that chart type (`DateTimeRequest` for horoscope/nodes, `TransitRequest` for transits/age points, `SolarReturnRequest`, `SynastryRequest`). An unknown `chart_type` is rejected by the path `Literal` with 422 |
+| POST | `/chart-data/{chart_type}` | Chart data as `{ chart_type, groups[] }`. `chart_type` is one of `horoscope`, `nodes`, `synastry`, `transits`, `solar_return`, `age_points`, `combin_transits`; the body is the request model of that chart type (`DateTimeRequest` for horoscope/nodes, `TransitRequest` for transits/age points, `SolarReturnRequest`, `SynastryRequest`, `CombinTransitRequest` for `combin_transits`). An unknown `chart_type` is rejected by the path `Literal` with 422 |
+
+#### Combin transits (`app/routers/combin_transits.py`)
+
+| Method | Path | Description | Auth |
+|--------|------|-------------|------|
+| POST | `/combin-transits/stream` | Combin transits with streamed AI interpretation (SSE) for two persons and a transit date (`transitdate`); birth data are resolved server-side from `person_a_id`/`person_b_id` (each `null` = own profile) | Bearer |
+| POST | `/combin-transits/graphic` | Combin chart graphic as PNG (Combin inside, transits outside), `width`/`height` query 200–2048 (default 750) | Bearer |
+| POST | `/chart-data/combin_transits` | Combin transits as chart-data DTO (see Chart data above) | Bearer |
+
+The Combin moment and place are computed from both birth data (arithmetic mean of the two UTC times and of latitude/longitude, then an MC correction; see `docs/ARCHITECTURE.md`); they are not request fields. The transit itself is calculated at the Combin place for the given `transitdate`. If a birth time is missing, the calculation uses 12:00 and the response/UI marks it. Errors use fixed German texts without exception details: `400` for same person or invalid birth data, `422` for an unknown birth timezone or an invalid transit date, `403`/`404`/`409` for follow-up appends to another session, `429` for the AI rate limit and `500` when the Combin cannot be calculated. The SSE stream emits `meta`, then optionally `status` with `{"phase": "thinking"}` while the provider thinks, then `summary_delta`, `done`, `saved` or `error` (see Server-Sent Events).
 
 #### Date/time helpers (`app/routers/date_time.py`)
 
@@ -331,7 +341,7 @@ Requires authentication (router-level `require_authenticated_user`).
 | GET | `/wiki/cover-preview` | Rendered WebP for `glyph`/`bg`/`fg` (`variant=full\|tile`), writes nothing | Admin |
 | GET | `/wiki/cover-suggestion` | Glyph suggestion from title/category (`{glyph, name}`) | Admin |
 | POST | `/wiki/cover-bulk-apply` | Apply the suggestion to up to 100 entries of a category without an image (`{checked, updated, skipped, remaining, stamp}`) | Admin |
-| POST | `/wiki/build` | Trigger the external Astro wiki build (`http://wiki-builder:9000/build`, request timeout 260 s); `502` with the builder's error text on a failed build, `504` on timeout, `503` when unreachable | Admin |
+| POST | `/wiki/build` | Trigger the external Astro wiki build (`http://wiki-builder:9000/build`, request timeout 260 s); `502` with the fixed text „Der Wiki-Build ist fehlgeschlagen.“ on a failed build (details only in the server log), `504` on timeout, `503` when unreachable | Admin |
 | GET | `/static/wiki-covers/{filename}` | Cover WebP (`<32 hex>.webp`), render-on-miss fallback behind nginx (`app/routers/covers.py`); not under `/api` | No |
 
 The build and curation rows all hang on the same server-side definition of "public"
@@ -376,10 +386,20 @@ The rendered master is **400x210 px**; the CMS preview tile (`variant=tile`) is 
 `aspect-ratio` of every cover surface is unchanged.
 
 A missing file is rendered on the first request (render-on-miss,
-`app/routers/covers.py`); a hash outside the whitelist (35 glyphs × 50 allowed colour pairs) answers
+`app/routers/covers.py`); a hash outside the whitelist answers
 404 without rendering, without a database read and without creating a file. The preview endpoint is
 the exception: `GET /wiki/cover-preview` composes the same image in memory, writes nothing, and
 answers with `Cache-Control: private, max-age=60`.
+
+Two cover modes exist (`app/services/wiki_covers.py`, `COVER_RENDER_VERSION = '4'`, part of every
+hash): a glyph cover (one of the 35 glyphs with the two colour presets above) and an aspect cover.
+An aspect cover key has the form `asp:<planetA>:<aspektwort>:<planetB>` — Planet A, aspect word,
+Planet B, in that order — with both planets chosen from the ten font planets (sun, moon, mercury,
+venus, mars, jupiter, saturn, uranus, neptune, pluto; Earth is never an aspect partner) and the
+aspect word from the seven aspect names (conjunction, semisextile, sextile, square, trine,
+quincunx, opposition). The same planet may stand on both sides; a lone aspect sign
+(`asp:<aspektwort>`) is also renderable. The aspect layout (`asp:` keys use the `aspect` payload
+and `ASPECT_LAYOUT`) is part of the hash, so a `COVER_RENDER_VERSION` bump produces new URLs.
 
 ### Theme & glyphs
 
@@ -624,6 +644,7 @@ Streaming endpoints:
 - `POST /nodes/stream`
 - `POST /synastry/stream`
 - `POST /age-points/stream`
+- `POST /combin-transits/stream`
 - `POST /interpretations/{interpretation_id}/messages`
 
 ### Event sequence
@@ -631,16 +652,21 @@ Streaming endpoints:
 1. **`meta`** — the full calculation payload (planets, houses, aspects, etc.) with the AI
    prompt field removed. For synastry: `comparison_mode`, `planet_entries_a`,
    `planet_entries_b`, `cross_aspects`.
-2. **`summary_delta`** — repeated; `{"content": "<chunk>"}`. Concatenate chunks to rebuild
+2. **`status`** — `{"phase": "thinking"}` at most once, before the first text chunk, while the
+   provider is in its thinking phase (`iter_with_thinking_status` in
+   `app/routers/_sse_utils.py`; the combin-transits stream forwards it as
+   `sse_event("status", {"phase": "thinking"})`). Clients use it to show that the answer is
+   being thought through; it carries no answer text.
+3. **`summary_delta`** — repeated; `{"content": "<chunk>"}`. Concatenate chunks to rebuild
    the interpretation.
-3. **`done`** — `{"summary": "<full text>"}`. Emitted even when the AI answer was served from
+4. **`done`** — `{"summary": "<full text>"}`. Emitted even when the AI answer was served from
    cache (then no `summary_delta` events occur). If no AI prompt could be built, an `error`
    event carrying `MISSING_CHART_DATA_DETAIL` is sent immediately after `meta` instead — no
    `done`, and nothing is saved (`missing_chart_data_event()` in `app/routers/_sse_utils.py`).
-4. **`saved`** — `{"interpretation_id": <int>}`. Emitted for authenticated users after the
+5. **`saved`** — `{"interpretation_id": <int>}`. Emitted for authenticated users after the
    result is persisted to the interpretation store. Some endpoints emit this only when a
    summary actually exists.
-5. **`error`** — `{"detail": "<message>"}` on streaming failure.
+6. **`error`** — `{"detail": "<message>"}` on streaming failure.
 
 When `DISABLE_AI=true`, the interpretations follow-up endpoint emits a placeholder
 `summary_delta` + `done` instead of calling the provider.
@@ -660,7 +686,7 @@ The API uses standard HTTP status codes. Errors are returned as
 | `423` | Account temporarily locked after too many failed logins (with `Retry-After` header) |
 | `429` | Rate limit exceeded — login/register/refresh or AI daily quota (with `Retry-After` header) |
 | `500` | Internal server error / unexpected calculation failure |
-| `502` | Upstream failure: AI provider call failed on `POST /age-points`; wiki builder answered with an error on `POST /wiki/build` (`Wiki build failed: …`) |
+| `502` | Upstream failure: AI provider call failed on `POST /age-points`; wiki builder answered with an error on `POST /wiki/build` (fixed text „Der Wiki-Build ist fehlgeschlagen.“, details only in the server log) |
 | `503` | Wiki build server unreachable (`/wiki/build`); or the auth store unreachable while `VALKEY_URL` is set — every auth path and blacklist read answers `503` with `Retry-After` and `Authentifizierung ist vorübergehend nicht verfügbar` (fail-closed, `app/services/auth_store.py`) |
 | `504` | Wiki build timed out (`POST /wiki/build`) |
 
@@ -705,5 +731,11 @@ The `/api/` location additionally applies `limit_req zone=api burst=50 nodelay;`
 whole SPA traffic traverses this location, so the whole page load counts against the IP-level
 burst limiter on top of the application limits. The burst is derived from the measured 1-second
 peak of API requests per client (24 req/s → 2× = 48, rounded to 50, minimum 40, cap 50).
+
+The one exception is `location ^~ /api/wiki/cover-preview` (Phase 71, D-10): as the longest
+`^~` prefix it wins over `/api/`, repeats the same proxy block, but applies
+`limit_req zone=coverpreview burst=100 nodelay;` (zone `10r/s` in `docker/nginx.conf`), so that
+opening the cover picker — 35 tile previews in one burst — does not exhaust the `api` burst.
+The cover render fallback (`@cover_miss`) and every other API path stay on the `api` zone.
 
 <!-- VERIFY: The effective rate limit is only visible in the rendered /etc/nginx/conf.d/default.conf at runtime: nginx applies `limit_req zone=api` with burst 50 from this template, while the zone rate (10 r/s) is declared in docker/nginx.conf; neither is covered by the API test suite. -->

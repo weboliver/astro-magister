@@ -14,6 +14,7 @@ import { COMPOSER_TEXT } from '../utils/streamErrors'
  * @param {boolean} [props.yearOnly=false] - If true, only display year in date format
  * @param {number} [props.selectedInterpretationId] - Pre-selected interpretation ID
  * @param {boolean} [props.locked=false] - Sperrt Select und „Auswertung anzeigen“ und zeigt den Grund (D-18)
+ * @param {string} [props.timeZone] - Zone für gespeicherte UTC-Stichtage (Combin-Transite); ohne Angabe Browser-Zone
  * @returns {JSX.Element|null} Rendered dropdown, or null if no interpretations exist
  */
 export default function InterpretationHistoryDropdown({
@@ -25,6 +26,7 @@ export default function InterpretationHistoryDropdown({
   yearOnly = false,
   selectedInterpretationId,
   locked = false,
+  timeZone,
 }) {
   const { interpretations, loadingList, listInterpretations, loadInterpretation } = useInterpretations()
   const [selectedId, setSelectedId] = useState('')
@@ -54,6 +56,18 @@ export default function InterpretationHistoryDropdown({
   }, [selectedInterpretationId, interpretations])
 
   const formatDate = (item) => {
+    // D-16: Combin-Stichtage sind in UTC gespeichert und werden für die Anzeige in die
+    // Zone von Person A umgerechnet (Datum **und** Uhrzeit, Ausgabe nur als Datum).
+    if (item.context_type === 'combin_transits' && item.interp_year && item.interp_month && item.interp_day) {
+      const d = new Date(Date.UTC(
+        item.interp_year,
+        item.interp_month - 1,
+        item.interp_day,
+        item.interp_hour ?? 0,
+        item.interp_minute ?? 0
+      ))
+      return d.toLocaleDateString('de-DE', { timeZone })
+    }
     if (yearOnly) {
       return item.interp_year ? String(item.interp_year) : ''
     }
@@ -71,6 +85,11 @@ export default function InterpretationHistoryDropdown({
       const person2 = item.user_person_2_name || item.user_person_2?.name || 'Unbekannte Person'
       const mode = item.comparison_mode === 'hh' ? 'Häuser' : 'Radix'
       return `${date} · ${person1} + ${person2} (${mode})`
+    }
+    if (item.context_type === 'combin_transits') {
+      const person1 = item.user_person_name || item.user_person?.name || 'Unbekannte Person'
+      const person2 = item.user_person_2_name || item.user_person_2?.name || 'Unbekannte Person'
+      return `Combin-Transite ${person1} & ${person2}, ${date}`
     }
     let question = 'keine optionale Zusatzfrage'
     if (item.first_question && item.first_question.trim()) {

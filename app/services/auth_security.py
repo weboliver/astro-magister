@@ -501,19 +501,27 @@ def clear_failed_logins(username: str) -> None:
 def validate_password_strength(password: str) -> Optional[str]:
     """Validate password meets minimum strength requirements.
 
+    Rejects non-UTF-8-encodable passwords (lone surrogates) at the input boundary
+    before the strength rules, so an invalid string never reaches a hash call.
+
     Args:
         password: Password to validate.
 
     Returns:
         Error message if invalid, None if valid.
     """
-    if len(password or '') < 8:
+    candidate = password or ''
+    try:
+        candidate.encode('utf-8')
+    except UnicodeEncodeError:
+        return 'Passwort enthält ungültige Zeichen'
+    if len(candidate) < 8:
         return 'Passwort muss mindestens 8 Zeichen lang sein'
-    if not re.search(r'[A-Z]', password):
+    if not re.search(r'[A-Z]', candidate):
         return 'Passwort muss mindestens einen Großbuchstaben enthalten'
-    if not re.search(r'\d', password):
+    if not re.search(r'\d', candidate):
         return 'Passwort muss mindestens eine Zahl enthalten'
-    if not re.search(r'[^A-Za-z0-9]', password):
+    if not re.search(r'[^A-Za-z0-9]', candidate):
         return 'Passwort muss mindestens ein Sonderzeichen enthalten'
     return None
 

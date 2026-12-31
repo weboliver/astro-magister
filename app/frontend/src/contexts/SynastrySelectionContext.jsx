@@ -26,6 +26,7 @@ export function SynastrySelectionProvider({ children }){
   const {
     persons,
     loading,
+    loadError,
     selectedPersonId: globalSelectedPersonId,
     selectedPerson: globalSelectedPerson,
     selectPersonId: globalSelectPersonId,
@@ -38,6 +39,9 @@ export function SynastrySelectionProvider({ children }){
     const parsed = Number(stored)
     return Number.isNaN(parsed) ? null : parsed
   })
+  // `true`, solange die Seite eine gespeicherte Auswertung zeigt, deren zweite Seite das eigene
+  // Profil ist (`user_person_id_2` null). Dann ist die leere Wahl gewollt und keine Vorauswahl fällig.
+  const [ownProfileAsB, setOwnProfileAsB] = useState(false)
   const hasAuthenticatedRef = useRef(false)
 
   useEffect(() => {
@@ -84,12 +88,14 @@ export function SynastrySelectionProvider({ children }){
   // Benutzer-ID und darf nicht gegen `user_persons.id` gefiltert werden.
   useEffect(() => {
     if (selectedPersonBId !== null) return
+    // Eine Vorauswahl wäre hier ein Personenwechsel und würde die geladene Auswertung leeren.
+    if (ownProfileAsB) return
     if (loading) return
     if (!persons.length) return
     const fallback = persons.find(person => person.id !== globalSelectedPersonId)
     if (!fallback) return
     storeSelectionB(fallback.id)
-  }, [persons, loading, globalSelectedPersonId, selectedPersonBId, storeSelectionB])
+  }, [persons, loading, globalSelectedPersonId, selectedPersonBId, ownProfileAsB, storeSelectionB])
 
   const selectedPersonB = useMemo(() => {
     if (selectedPersonBId === null) return null
@@ -100,6 +106,7 @@ export function SynastrySelectionProvider({ children }){
     <SynastrySelectionContext.Provider value={{
       persons,
       loading,
+      loadError,
       refreshPersons,
       // Person A mirrors the global selection (same profile on every page)
       selectedPersonAId: globalSelectedPersonId,
@@ -109,6 +116,8 @@ export function SynastrySelectionProvider({ children }){
       selectedPersonBId,
       selectedPersonB,
       selectPersonBId: storeSelectionB,
+      ownProfileAsB,
+      setOwnProfileAsB,
     }}>
       {children}
     </SynastrySelectionContext.Provider>
@@ -119,6 +128,8 @@ export function SynastrySelectionProvider({ children }){
  * Hook to access synastry selection state for a specific person slot.
  * Returns an interface compatible with PersonSelector's expectations:
  *   { selectedPersonId, selectedPerson, selectPersonId, persons, loading, refreshPersons }
+ * Slot B additionally returns { ownProfileAsB, setOwnProfileAsB }: while set, an empty slot B
+ * means "own profile" (loaded history entry) and is not replaced by the first allowed person.
  *
  * @param {'A'|'B'} index - Which person slot to access ('A' or 'B')
  * @returns {Object} Mapped context values for the specified person slot
@@ -137,6 +148,7 @@ export function useSynastrySelection(index){
     return {
       persons: ctx.persons,
       loading: ctx.loading,
+      loadError: ctx.loadError,
       selectedPersonId: ctx.selectedPersonAId,
       selectedPerson: ctx.selectedPersonA,
       selectPersonId: ctx.selectPersonAId,
@@ -147,9 +159,15 @@ export function useSynastrySelection(index){
   return {
     persons: ctx.persons,
     loading: ctx.loading,
+    loadError: ctx.loadError,
     selectedPersonId: ctx.selectedPersonBId,
     selectedPerson: ctx.selectedPersonB,
     selectPersonId: ctx.selectPersonBId,
     refreshPersons: ctx.refreshPersons,
+    // Für WR-11: Nur mit der Person-A-Wahl lässt sich prüfen, ob es überhaupt eine
+    // zulässige Vorauswahl für Person B gibt.
+    selectedPersonAId: ctx.selectedPersonAId,
+    ownProfileAsB: ctx.ownProfileAsB,
+    setOwnProfileAsB: ctx.setOwnProfileAsB,
   }
 }

@@ -325,7 +325,7 @@ Defaults not already listed in the environment-variable table above:
 | Setting | Default | Where defined |
 |---------|---------|---------------|
 | Swiss Ephemeris search path | `SWISS_EPHE_PATH` → `astronex/resources` → `resources` → repo root | `app/config.py:init_swisseph_path()` |
-| Nginx rate-limit zone `api` | `10r/s`, `burst=50`, `nodelay` (derived from the measured 1-s peak of API requests per client — 24 req/s → 2× = 48, rounded to 50, min 40, cap 50 — `nodelay` retained). Also applies to `/api/health` — there is exactly **one** zone | `docker/nginx.conf`, `docker/nginx.https.conf.template`, `docker/nginx.http.conf.template` |
+| Nginx rate-limit zones `api` and `coverpreview` | `api`: `10r/s`, `burst=50`, `nodelay` (derived from the measured 1-s peak of API requests per client — 24 req/s → 2× = 48, rounded to 50, min 40, cap 50 — `nodelay` retained); also applies to `/api/health`. Since Phase 71 (D-10) a second zone `coverpreview` (`10r/s`, `burst=100`, `nodelay`) serves only `/api/wiki/cover-preview` — the longest `^~` prefix — so opening the cover picker (35 tiles) does not exhaust the `api` burst; every other API path keeps the `api` zone | `docker/nginx.conf`, `docker/nginx.https.conf.template`, `docker/nginx.http.conf.template` |
 | Nginx `client_max_body_size` | `20m` | `docker/nginx.https.conf.template`, `docker/nginx.http.conf.template` |
 | Nginx TLS versions | `TLSv1.2 TLSv1.3` | `docker/nginx.https.conf.template` |
 | Nginx HSTS | `max-age=31536000; includeSubDomains` | `docker/nginx.https.conf.template` |

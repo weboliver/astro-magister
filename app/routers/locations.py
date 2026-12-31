@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from typing import List, Dict
 from sqlalchemy import func
@@ -7,6 +9,7 @@ from app.db.models.locations import CountryName, WorldAdminRegion, Location, Usa
 from app.services.astro_env import COUNTRY_TRANSLATIONS
 from app.routers.auth import require_authenticated_user
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["locations"], dependencies=[Depends(require_authenticated_user)])
 
 SUPPORTED_COUNTRY_LANGS = {"es": 0, "en": 1, "de": 2, "ca": 3}
@@ -102,7 +105,8 @@ def list_countries(request: Request, lang: str = Query(None, description="Langua
         ]
         return sorted(res, key=lambda x: x['name'] or '')
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception('Laenderliste konnte nicht geladen werden')
+        raise HTTPException(status_code=500, detail='Die Länderliste konnte nicht geladen werden.') from e
     finally:
         session.close()
 
@@ -168,7 +172,8 @@ def list_regions(country: str = Query(..., description="Country code e.g. 'DE'")
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception('Regionenliste konnte nicht geladen werden')
+        raise HTTPException(status_code=500, detail='Die Regionenliste konnte nicht geladen werden.') from e
     finally:
         session.close()
 
@@ -212,6 +217,7 @@ def list_cities(country: str = Query(..., description="Country code/table name")
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception('Staedteliste konnte nicht geladen werden')
+        raise HTTPException(status_code=500, detail='Die Liste der Städte konnte nicht geladen werden.') from e
     finally:
         session.close()

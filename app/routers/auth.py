@@ -2,6 +2,7 @@ from datetime import timezone
 from typing import Optional
 
 import asyncio
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -39,6 +40,7 @@ from app.services.auth import (
 )
 from fastapi_users import exceptions as fastapi_users_exceptions
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 bearer_scheme = HTTPBearer(
     auto_error=False,
@@ -559,9 +561,10 @@ def update_provider_config(payload: ProviderConfigIn, user=Depends(require_admin
         session.commit()
     except Exception as e:
         session.rollback()
+        logger.exception('Provider-Einstellungen konnten nicht gespeichert werden')
         raise HTTPException(
             status_code=500,
-            detail=f'Provider-Einstellungen konnten nicht gespeichert werden: {e}',
+            detail='Provider-Einstellungen konnten nicht gespeichert werden.',
         )
     finally:
         session.close()
@@ -653,10 +656,11 @@ async def change_password(
     password_error = validate_password_strength(payload.new_password)
     if password_error:
         raise HTTPException(status_code=400, detail=password_error)
-    # WR-02: die drei Service-Aufrufe unten sind synchron — bcrypt (~250 ms) plus SQLAlchemy
-    # blockieren sonst den Event-Loop dieses Workers, also auch SSE-Streams und Health-Checks.
-    # Sie laufen deshalb im Threadpool (Hausmuster app/routers/houses.py); die await-Zeilen
-    # (get_user_by_id_async, issue_access_token) bleiben unveraendert.
+    # WR-02: die drei Service-Aufrufe unten sind synchron — Argon2id (~67.5-71.6 ms Hash,
+    # ~66.7-68.6 ms Verify im api-Container; m=64 MiB, t=3, p=4, Messung 2026-12-19) plus
+    # SQLAlchemy blockieren sonst den Event-Loop dieses Workers, also auch SSE-Streams und
+    # Health-Checks. Sie laufen deshalb im Threadpool (Hausmuster app/routers/houses.py); die
+    # await-Zeilen (get_user_by_id_async, issue_access_token) bleiben unveraendert.
     ok, was_required = await asyncio.to_thread(
         auth_service.change_password,
         user['id'],

@@ -1,18 +1,21 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Optional
 import asyncio
 import logging
 import secrets
 
 import jwt
-from sqlalchemy import desc, func
+from sqlalchemy import desc, func, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 
 import app.config as app_config
 from app.db.session import get_session
 from app.db.models.users import AuthAuditLog, RefreshToken, Role, User, UserPerson, UserProfile
-from app.services.password_utils import pwd_context, verify_password, hash_password
+from pwdlib.exceptions import UnknownHashError
+
+from app.services.password_utils import PASSWORD_HASH, is_damaged_password_hash
 
 logger = logging.getLogger(__name__)
 
@@ -166,51 +169,40 @@ def revoke_user_token_by_token(token: str):
 
 
 def get_password_hash(password: str) -> str:
-    """Hash a password using bcrypt.
+    """Hash a password with Argon2id via pwdlib (m=65536 KiB, t=3, p=4).
+
+    Every new hash uses Argon2id. Legacy bcrypt and PBKDF2-SHA256 hashes are
+    still verified and are replaced by an Argon2id hash on the next successful
+    login.
 
     Args:
         password: Plain text password to hash.
 
     Returns:
-        Hashed password string.
+        Hashed password string beginning with ``$argon2id$``.
     """
-    return pwd_context.hash(password)
+    return PASSWORD_HASH.hash(password)
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a password against a bcrypt hash.
+    """Verify a password against a stored hash.
+
+    Uses the single ``PASSWORD_HASH`` instance: Argon2id hashes verify directly and
+    legacy bcrypt / PBKDF2-SHA256 hashes verify through the verify-only adapters.
+    Unknown hash formats fail closed with ``False``. A successful login against a
+    legacy hash automatically replaces it with an Argon2id hash in the login path.
 
     Args:
         plain_password: Plain text password to verify.
-        hashed_password: bcrypt hash to verify against.
+        hashed_password: Stored password hash to verify against.
 
     Returns:
         True if password matches, False otherwise.
     """
-    return pwd_context.verify(plain_password, hashed_password)
-
-
-def create_user(username: str, password: str) -> bool:
-    """Create a new user with username and password.
-
-    Args:
-        username: Desired username.
-        password: Plain text password (will be hashed).
-
-    Returns:
-        True if user created successfully, False if username exists.
-    """
-    session = get_session()
     try:
-        user = User(username=username, password_hash=get_password_hash(password))
-        session.add(user)
-        session.commit()
-        return True
-    except IntegrityError:
-        session.rollback()
+        return PASSWORD_HASH.verify(plain_password, hashed_password)
+    except (UnknownHashError, UnicodeError):
         return False
-    finally:
-        session.close()
 
 
 def authenticate_user(username: str, password: str) -> Optional[dict]:
@@ -1003,17 +995,73 @@ def user_to_dict(user: User) -> dict:
 def _authenticate_by_username_sync(username: str, password: str) -> Optional[User]:
     """Blocking body of :func:`authenticate_by_username` — runs in the threadpool.
 
-    Keeps the session lifecycle and the bcrypt verify in one place; ``asyncio.to_thread``
-    moves it off the event loop (N-1).
+    Keeps the session lifecycle, the Argon2id verify (api container, measured
+    2026-12-19: hash 67.5–71.6 ms, verify 66.7–68.6 ms; m=64 MiB, t=3, p=4) and the
+    login rehash in one place; ``asyncio.to_thread`` moves it off the event loop (N-1).
+    A successful login against a legacy bcrypt or PBKDF2-SHA256 hash writes the Argon2id
+    hash returned by ``verify_and_update`` back to ``users.password_hash`` in the same
+    session. A failed rehash commit is best effort: the login still succeeds with the
+    verified user.
     """
     session = get_session()
     try:
         user = session.query(User).filter(User.username == username.strip()).first()
         if user is None:
             return None
-        verified, _ = pwd_context.verify_and_update(password, user.hashed_password)
-        if not verified:
+        try:
+            verified, updated_hash = PASSWORD_HASH.verify_and_update(
+                password, user.password_hash
+            )
+        except UnknownHashError:
+            logger.warning('Anmeldung mit unbekanntem Hash-Format fuer Benutzer %s', username)
             return None
+        except UnicodeError:
+            # Only a password with a lone surrogate against a valid Argon2 hash
+            # reaches here; damaged hashes return verified == False and take the
+            # D-08 warning path below.
+            return None
+        if not verified:
+            if is_damaged_password_hash(user.password_hash):
+                logger.warning(
+                    'Anmeldung mit beschaedigtem Hash-Format fuer Benutzer %s', username
+                )
+            return None
+        if updated_hash is not None:
+            user_id, user_name = user.id, user.username
+            old_hash = user.password_hash
+            try:
+                result = session.execute(
+                    update(User)
+                    .where(User.id == user_id, User.password_hash == old_hash)
+                    .values(password_hash=updated_hash)
+                    .execution_options(synchronize_session=False)
+                )
+                if result.rowcount == 1:
+                    session.commit()
+                else:
+                    session.rollback()
+                    logger.warning(
+                        'Rehash uebersprungen (Passwort parallel geaendert) fuer Benutzer %s',
+                        username,
+                    )
+            except Exception:
+                logger.exception(
+                    'Rehash nach Login fehlgeschlagen fuer Benutzer %s', username
+                )
+                try:
+                    session.rollback()
+                except Exception:
+                    logger.exception(
+                        'Rollback nach Rehash-Fehler fehlgeschlagen fuer Benutzer %s',
+                        username,
+                    )
+                    return SimpleNamespace(id=user_id, username=user_name)
+            try:
+                session.expire(user)
+                session.refresh(user)
+            except Exception:
+                logger.exception('Benutzer nach Rehash nicht neu ladbar: %s', username)
+                return SimpleNamespace(id=user_id, username=user_name)
         return user
     finally:
         session.close()
@@ -1022,7 +1070,8 @@ def _authenticate_by_username_sync(username: str, password: str) -> Optional[Use
 async def authenticate_by_username(username: str, password: str) -> Optional[User]:
     """Authenticate a user by username and password (async).
 
-    The blocking half — SQLAlchemy query plus bcrypt verify (~250 ms) — runs in
+    The blocking half — SQLAlchemy query plus Argon2id verify (api container, measured
+    2026-12-19: hash 67.5–71.6 ms, verify 66.7–68.6 ms; m=64 MiB, t=3, p=4) — runs in
     :func:`asyncio.to_thread`. Without the offload every unauthenticated login stalls the
     whole uvicorn worker, including SSE streams and health checks (N-1, twin of WR-02).
 
@@ -1044,8 +1093,9 @@ def _create_user_with_username_sync(
 ) -> User:
     """Blocking body of :func:`create_user_with_username` — runs in the threadpool.
 
-    Keeps the session lifecycle and the bcrypt hash in one place; ``asyncio.to_thread``
-    moves it off the event loop (N-1).
+    Keeps the session lifecycle and the Argon2id hash (api container, measured
+    2026-12-19: hash 67.5–71.6 ms, verify 66.7–68.6 ms; m=64 MiB, t=3, p=4) in one
+    place; ``asyncio.to_thread`` moves it off the event loop (N-1).
     """
     session = get_session()
     try:
@@ -1053,7 +1103,7 @@ def _create_user_with_username_sync(
         if existing is not None:
             from fastapi_users import exceptions as fu_exc
             raise fu_exc.UserAlreadyExists()
-        hashed = pwd_context.hash(password)
+        hashed = PASSWORD_HASH.hash(password)
         user = User(username=username.strip(), password_hash=hashed)
         session.add(user)
         session.flush()
@@ -1082,8 +1132,10 @@ async def create_user_with_username(
 ) -> User:
     """Create a new user with username and password (async).
 
-    The blocking half — duplicate check, bcrypt hash (~250 ms) and the two inserts — runs in
-    :func:`asyncio.to_thread`, so a registration cannot stall the worker's event loop (N-1).
+    The blocking half — duplicate check, Argon2id hash (api container, measured
+    2026-12-19: hash 67.5–71.6 ms, verify 66.7–68.6 ms; m=64 MiB, t=3, p=4) and the two
+    inserts — runs in :func:`asyncio.to_thread`, so a registration cannot stall the
+    worker's event loop (N-1).
 
     Args:
         username: Desired username.
@@ -1136,8 +1188,10 @@ async def issue_access_token(user: User) -> str:
 
     Builds the token manually to include a `jti` claim required for blacklisting.
 
-    Deliberately **not** offloaded via ``asyncio.to_thread`` (N-1): no DB I/O, no bcrypt,
-    only an HS256 encode in the microsecond range — a thread hop would be pure overhead.
+    Deliberately **not** offloaded via ``asyncio.to_thread`` (N-1): no DB I/O, no Argon2id
+    (api container, measured 2026-12-19: hash 67.5–71.6 ms, verify 66.7–68.6 ms;
+    m=64 MiB, t=3, p=4), only an HS256 encode in the microsecond range — a thread hop
+    would be pure overhead.
 
     Args:
         user: User object to issue token for.

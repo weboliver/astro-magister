@@ -4,7 +4,7 @@ import json
 import logging
 from app.services.ephemeris import julday, calc_ut, houses
 
-from app.routers._sse_utils import missing_chart_data_event, stream_error_event
+from app.routers._sse_utils import STREAM_ERROR_DETAIL, _save_stream_result_sync, iter_with_thinking_status, missing_chart_data_event, stream_error_event
 logger = logging.getLogger(__name__)
 from app import config as app_config
 from app.schemas.datetime_models import DateTimeRequest
@@ -26,7 +26,7 @@ from app.static.aspect_names import get_aspect_english_by_index
 from app.services import prompts
 from app.static.zodiac_names import get_zodiac_name
 from app.services.astro_env import Chart, ensure_orbs, planames
-from pytz import timezone as pytz_timezone
+from app.services.tz_conversion import utc_julday_components
 try:
     from timezonefinder import TimezoneFinder
 except Exception as e:
@@ -103,22 +103,15 @@ def _build_horoscope_response_data(request: DateTimeRequest) -> dict:
         app_config.init_swisseph_path()
     except Exception as e:
         logger.debug(f"Swiss Ephemeris init failed: {e}")
-    # compute decimal hour in UT
-    decimal_hour = request.hour + request.minute / 60.0 + request.second / 3600.0
-    if getattr(request, 'timezone', None):
-        try:
-            local_dt = pytz_timezone(request.timezone).localize(
-                __import__('datetime').datetime(
-                    request.year, request.month, request.day,
-                    request.hour, request.minute, request.second
-                ), is_dst=True
-            )
-            ut = local_dt.astimezone(pytz_timezone('UTC'))
-            decimal_hour = ut.hour + ut.minute / 60.0 + ut.second / 3600.0
-        except Exception:
-            pass
+    # UTC-Datum und UTC-Stunde als Paar (WR-07): bei unbekannter Zone bleibt die
+    # lokale Wandzeit unveraendert (D-07), die Anzeige unten bleibt lokal.
+    ut_year, ut_month, ut_day, decimal_hour = utc_julday_components(
+        request.year, request.month, request.day,
+        request.hour, request.minute, request.second,
+        getattr(request, 'timezone', None),
+    )
 
-    jd = julday(request.year, request.month, request.day, decimal_hour)
+    jd = julday(ut_year, ut_month, ut_day, decimal_hour)
     birth = f"{request.year:04d}-{request.month:02d}-{request.day:02d}"
 
     planet_list = []
@@ -418,7 +411,7 @@ def get_horoscope(payload: DateTimeRequest, request: Request):
         raise
     except Exception as e:
         logger.exception("Error in /horoscope")
-        raise HTTPException(status_code=400, detail=f"Error calculating horoscope: {str(e)}")
+        raise HTTPException(status_code=400, detail="Das Horoskop konnte nicht berechnet werden.")
 
 
 @router.post("/horoscope/stream")
@@ -442,7 +435,7 @@ async def get_horoscope_stream(payload: DateTimeRequest, request: Request):
     provider = None
     summary_prompt = ""
     try:
-        response_data = _build_horoscope_response_data(payload)
+        response_data = await asyncio.to_thread(_build_horoscope_response_data, payload)
         if response_data['summary_prompt']:
             user = _get_user_from_request(request)
             role_name = _resolve_role_name_for_horoscope(request, payload)
@@ -458,7 +451,7 @@ async def get_horoscope_stream(payload: DateTimeRequest, request: Request):
                 system_prompt=HOROSCOPE_SYSTEM_PROMPT,
             )
             if cached_summary is None:
-                rate_limit = check_ai_rate_limit(request, user_id=user['id'] if user else None, feature='horoscope')
+                rate_limit = await asyncio.to_thread(check_ai_rate_limit, request, user_id=user['id'] if user else None, feature='horoscope')
                 if not rate_limit.allowed:
                     log_auth_event(
                         event_type='ai_rate_limited',
@@ -478,7 +471,7 @@ async def get_horoscope_stream(payload: DateTimeRequest, request: Request):
         raise
     except Exception as e:
         logger.exception("Error preparing /horoscope/stream")
-        raise HTTPException(status_code=400, detail=f"Error calculating horoscope: {str(e)}")
+        raise HTTPException(status_code=400, detail="Das Horoskop konnte nicht berechnet werden.")
 
     async def event_stream():
         if not summary_prompt:
@@ -492,78 +485,19 @@ async def get_horoscope_stream(payload: DateTimeRequest, request: Request):
 
         yield _sse_event("meta", meta_payload)
 
-        if cached_summary is not None:
+        if cached_summary is not None and cached_summary.strip():
             yield _sse_event("done", {"summary": cached_summary})
             if user:
                 try:
-                    db = get_session()
-                    try:
-                        _interp_id = _istore.save_or_append_stream_result(
-                            db,
-                            user_id=user['id'],
-                            interpretation_id=getattr(payload, 'interpretation_id', None),
-                            user_question=getattr(payload, 'additional_question', None) or "",
-                            query_content=summary_prompt or "",
-                            assistant_content=cached_summary,
-                            user_persons_id=getattr(payload, 'person_id', None),
-                            context_type="horoscope",
-                            model=provider.model_name,
-                            interp_year=payload.year,
-                            interp_month=payload.month,
-                            interp_day=payload.day,
-                            interp_hour=getattr(payload, 'hour', None),
-                            interp_minute=getattr(payload, 'minute', None),
-                            location_latitude=getattr(payload, 'latitude', None),
-                            location_longitude=getattr(payload, 'longitude', None),
-                        )
-                        yield _sse_event("saved", {"interpretation_id": _interp_id})
-                    finally:
-                        db.close()
-                except Exception:
-                    logger.exception("Failed to save cached interpretation for horoscope")
-            return
-
-        try:
-            async for chunk in provider.stream_completion(
-                summary=summary_prompt,
-                system_prompt=HOROSCOPE_SYSTEM_PROMPT,
-            ):
-                summary_parts.append(chunk)
-                yield _sse_event("summary_delta", {"content": chunk})
-
-            # If we didn't receive any streamed chunks, try a synchronous fallback
-            if not summary_parts:
-                try:
-                    logger.debug("No streamed chunks received, invoking synchronous fallback")
-                    text = await asyncio.to_thread(
-                        provider.chat_completion,
-                        summary_prompt,
-                        HOROSCOPE_SYSTEM_PROMPT,
-                    )
-                    summary_parts = [text]
-                    logger.debug("Fallback returned length=%d", len(text))
-                except Exception:
-                    logger.exception("Synchronous fallback to chat_completion failed")
-
-            full_summary = "".join(summary_parts)
-            logger.debug("Assembled full summary, length=%d", len(full_summary))
-            try:
-                provider.cache_result(summary_prompt, HOROSCOPE_SYSTEM_PROMPT, full_summary)
-                logger.debug("Wrote full summary to cache")
-            except Exception:
-                logger.exception("Failed to set cache")
-
-            yield _sse_event("done", {"summary": full_summary})
-            try:
-                db = get_session()
-                try:
-                    _interp_id = _istore.save_or_append_stream_result(
-                        db,
+                    _interp_id = await asyncio.to_thread(
+                        _save_stream_result_sync,
+                        _istore,
+                        get_session,
                         user_id=user['id'],
                         interpretation_id=getattr(payload, 'interpretation_id', None),
                         user_question=getattr(payload, 'additional_question', None) or "",
                         query_content=summary_prompt or "",
-                        assistant_content=full_summary,
+                        assistant_content=cached_summary,
                         user_persons_id=getattr(payload, 'person_id', None),
                         context_type="horoscope",
                         model=provider.model_name,
@@ -576,8 +510,73 @@ async def get_horoscope_stream(payload: DateTimeRequest, request: Request):
                         location_longitude=getattr(payload, 'longitude', None),
                     )
                     yield _sse_event("saved", {"interpretation_id": _interp_id})
-                finally:
-                    db.close()
+                except Exception:
+                    logger.exception("Failed to save cached interpretation for horoscope")
+            return
+
+        try:
+            async for kind, chunk in iter_with_thinking_status(
+                provider,
+                provider.stream_completion(
+                    summary=summary_prompt,
+                    system_prompt=HOROSCOPE_SYSTEM_PROMPT,
+                ),
+            ):
+                if kind == "status":
+                    yield _sse_event("status", {"phase": "thinking"})
+                    continue
+                summary_parts.append(chunk)
+                yield _sse_event("summary_delta", {"content": chunk})
+
+            # If we didn't receive any streamed chunks, try a synchronous fallback once.
+            # Fehler des Fallbacks laufen in den äußeren `except` und erreichen den Browser
+            # als bewusst formulierter Provider-Text bzw. STREAM_ERROR_DETAIL.
+            if not summary_parts:
+                logger.debug("No streamed chunks received, invoking synchronous fallback")
+                text = await asyncio.to_thread(
+                    provider.chat_completion,
+                    summary_prompt,
+                    HOROSCOPE_SYSTEM_PROMPT,
+                )
+                summary_parts = [text]
+                logger.debug("Fallback returned length=%d", len(text))
+
+            full_summary = "".join(summary_parts)
+            if not full_summary.strip():
+                yield _sse_event("error", {"detail": STREAM_ERROR_DETAIL})
+                return
+            logger.debug("Assembled full summary, length=%d", len(full_summary))
+            try:
+                provider.cache_result(summary_prompt, HOROSCOPE_SYSTEM_PROMPT, full_summary)
+                logger.debug("Wrote full summary to cache")
+            except Exception:
+                logger.exception("Failed to set cache")
+
+            yield _sse_event("done", {"summary": full_summary})
+            try:
+                _interp_id = await asyncio.to_thread(
+                    _save_stream_result_sync,
+                    _istore,
+                    get_session,
+                    user_id=user['id'],
+                    interpretation_id=getattr(payload, 'interpretation_id', None),
+                    user_question=getattr(payload, 'additional_question', None) or "",
+                    query_content=summary_prompt or "",
+                    assistant_content=full_summary,
+                    user_persons_id=getattr(payload, 'person_id', None),
+                    context_type="horoscope",
+                    model=provider.model_name,
+                    thinking_blocks=getattr(provider, "collected_thinking_blocks", []),
+                    thinking_reasoning_effort=getattr(provider, "reasoning_effort", None),
+                    interp_year=payload.year,
+                    interp_month=payload.month,
+                    interp_day=payload.day,
+                    interp_hour=getattr(payload, 'hour', None),
+                    interp_minute=getattr(payload, 'minute', None),
+                    location_latitude=getattr(payload, 'latitude', None),
+                    location_longitude=getattr(payload, 'longitude', None),
+                )
+                yield _sse_event("saved", {"interpretation_id": _interp_id})
             except Exception:
                 logger.exception("Failed to save interpretation after horoscope stream")
         except Exception as exc:
@@ -614,4 +613,5 @@ def get_horoscope_graphic(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Error rendering horoscope graphic: {exc}")
+        logger.exception("Horoskopgrafik konnte nicht erstellt werden")
+        raise HTTPException(status_code=500, detail="Die Horoskopgrafik konnte nicht erstellt werden.")

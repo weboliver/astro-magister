@@ -34,8 +34,9 @@ import {
  * @param {(content: string) => void} callbacks.onSummaryDelta - Called on 'summary_delta' event
  * @param {(summary: string) => void} callbacks.onDone - Called on 'done' event
  * @param {(id: number) => void} callbacks.onSaved - Called on 'saved' event
+ * @param {(phase: string) => void} [callbacks.onStatus] - Called on 'status' event (optional)
  */
-export async function streamInterpret(path, payload, { onMeta, onSummaryDelta, onDone, onSaved }) {
+export async function streamInterpret(path, payload, { onMeta, onSummaryDelta, onDone, onSaved, onStatus }) {
   let streamResp
   try {
     streamResp = await postStream(path, payload)
@@ -83,6 +84,8 @@ export async function streamInterpret(path, payload, { onMeta, onSummaryDelta, o
 
         if (parsed.event === 'meta') {
           onMeta(parsed.data)
+        } else if (parsed.event === 'status') {
+          if (parsed.data?.phase === 'thinking') onStatus?.('thinking')
         } else if (parsed.event === 'summary_delta') {
           onSummaryDelta(parsed.data.content || '')
         } else if (parsed.event === 'done') {
@@ -133,6 +136,7 @@ export function useInterpretationStream() {
    * @param {(content: string) => void} callbacks.onSummaryDelta - Called on 'summary_delta' event
    * @param {(summary: string) => void} callbacks.onDone - Called on 'done' event
    * @param {(id: number) => void} callbacks.onSaved - Called on 'saved' event
+   * @param {(phase: string) => void} [callbacks.onStatus] - Called on 'status' event (optional)
    * @param {(err: Error) => void} [callbacks.onError] - Called on error (optional)
    */
   const startStream = useCallback(async (path, payload, callbacks) => {

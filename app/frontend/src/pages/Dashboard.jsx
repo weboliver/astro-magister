@@ -10,14 +10,16 @@
  * @component
  * @returns {JSX.Element} Startseite mit Listenlandmark
  * @hook useState - Karten, Lade- und Fehlerzustand der Liste
- * @hook useEffect - Ruft die Karten beim Mount ab, unabhängig vom Sitzungszustand
+ * @hook useEffect - Ruft die Karten ab, sobald die Beiträge sichtbar sind (anonym nach der
+ * Sitzungsklärung, eingeloggt beim ersten „Beiträge"-Besuch) — danach einmal pro Mount
  * @hook useAuth - Liefert `profile`/`initialized` für den Sitzungsanker `data-session`
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import { useAuth } from '../contexts/AuthContext'
 import PersonSelector from '../components/PersonSelector'
 import { pages } from '../routing/pages'
+import { CALCULATOR_KEYS, labelOf, targetOf } from '../routing/navigation'
 import { get } from '../services/api'
 import { DEFAULT_COVER_URL } from '../services/covers'
 
@@ -39,6 +41,21 @@ const PERSON_LABEL = 'Person für Berechnungen'
 
 /** Hilfetext der Personenauswahl auf `/` — Bestand aus `PersonSelector`. */
 const PERSON_HELPER = 'Wähle eine gespeicherte Person oder nutze dein Profil'
+
+/**
+ * Kurze Sätze der sieben Auswertungs-Kacheln (Schlüssel = `CALCULATOR_KEYS`-Elemente).
+ * Sechs Sätze stammen vom früheren Dashboard, der Combin-Satz ist neu (Phase 70.2, D-02).
+ * Fehlt ein Eintrag, zeigt die Kachel nur ihren Titel.
+ */
+const CALC_DESCRIPTIONS = {
+  horoscope: 'Erkunde dein Geburtshoroskop mit Häusern und Aspekten.',
+  mondknoten: 'Mondknoten-Horoskop und ihre Bewegungen.',
+  transits: 'Transite zur Deutung aktueller Einflüsse.',
+  solar: 'Sonnenrückkehr-Chart für das nächste Lebensjahr.',
+  agepoints: 'Zeitliche Punkte und Lebensabschnitte.',
+  synastrie: 'Partnervergleich — zwei Horoskope im Vergleich.',
+  combinTransite: 'Transite zu eurem gemeinsamen Horoskop — für einen Stichtag deiner Wahl.',
+}
 
 /**
  * Fällt beim Bildfehler **einmalig** auf das Standardbild zurück.
@@ -63,6 +80,49 @@ function handleCoverError(event){
  */
 export default function Dashboard(){
   const { profile, initialized } = useAuth()
+  const [searchParams, setSearchParams] = useSearchParams()
+  // Der aktive Tab kommt allein aus der URL (D-08): nur der Literals-Wert `beitraege`
+  // zeigt die Beiträge — `/` und jeder unbekannte Wert fallen auf „Auswertungen" zurück.
+  // Der `tab`-Wert wird nie als Ziel, `href` oder `next` weiterverwendet (T-70.2-01).
+  const activeTab = searchParams.get('tab') === 'beitraege' ? 'beitraege' : 'auswertungen'
+
+  /** Setzt die Tab-Adresse — ohne Verlaufseintrag und ohne Scroll-Sprung (Wiki-Muster). */
+  function applySearchParams(mutate, options = { replace: true, preventScrollReset: true }){
+    const next = new URLSearchParams(searchParams)
+    mutate(next)
+    setSearchParams(next, options)
+  }
+
+  /** „Auswertungen" löscht den Parameter (reines `/`), „Beiträge" setzt ihn (D-08, D-09). */
+  function selectTab(tab){
+    applySearchParams((next) => {
+      if (tab === 'beitraege') next.set('tab', 'beitraege')
+      else next.delete('tab')
+    })
+  }
+
+  // Fokus-Ziele der Tab-Leiste: ein Pfeiltasten-Wechsel setzt den Fokus auf den neu
+  // aktiven Tab, damit er auf der Leiste bleibt statt auf `<body>` zu fallen (D-11, SC-4).
+  const tabAuswertungenRef = useRef(null)
+  const tabBeitraegeRef = useRef(null)
+
+  /**
+   * Pfeiltasten wechseln den Tab sofort, ohne zusätzliches Enter (D-11).
+   * Bei zwei Tabs ist der jeweils andere das zyklische Ziel in beide Richtungen;
+   * gewechselt wird über denselben `selectTab`-Pfad wie per Klick (nur URL — der
+   * `tab`-Wert wird nie als Ziel gelesen, T-70.2-03). Enter/Leertaste bleiben
+   * natives Button-Verhalten über `onClick`. Zusatztasten (Alt/Cmd/Strg/Shift)
+   * durchreichen: Alt+Pfeil ist „Zurück"/„Vor", nur die reine Pfeiltaste wechselt (D-09, WR-01).
+   */
+  function handleTabKeyDown(event){
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+    event.preventDefault()
+    const targetTab = activeTab === 'auswertungen' ? 'beitraege' : 'auswertungen'
+    selectTab(targetTab)
+    const targetRef = targetTab === 'beitraege' ? tabBeitraegeRef : tabAuswertungenRef
+    targetRef.current?.focus()
+  }
   const [cards, setCards] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -98,15 +158,19 @@ export default function Dashboard(){
     }
   }
 
+  // Merker gegen Doppelstart: die Karten werden pro Mount höchstens einmal automatisch
+  // geladen (der explizite Retry in `handleRetry` umgeht den Merker absichtlich).
+  const loadStartedRef = useRef(false)
+
+  // Einhänge-Merker für `load()`/`handleRetry` — nur beim Mount gesetzt und zurückgenommen.
   useEffect(() => {
     activeRef.current = true
-    // Öffentlicher Abruf: kein Warten auf `initialized`.
-    load(() => activeRef.current)
     return () => {
       activeRef.current = false
     }
-    // Nur beim Mount — die Liste hängt an keinem Sitzungszustand.
   }, [])
+
+
 
   /**
    * Wiederholungs-Abruf nach einem Fehler.
@@ -150,6 +214,24 @@ export default function Dashboard(){
   // damit nie CTA und Personenbereich gleichzeitig (oder nach der Klärung keiner) erscheinen.
   const sessionState = profile ? 'authenticated' : (initialized ? 'anonymous' : 'pending')
 
+  // Die kuratierte Liste erscheint anonym wie heute und eingeloggt nur im aktiven
+  // Panel „Beiträge" — in `pending` und im Panel „Auswertungen" existiert sie nicht im DOM.
+  const showList = sessionState === 'anonymous'
+    || (sessionState === 'authenticated' && activeTab === 'beitraege')
+
+  // Sichtbarkeitsgekoppelter Abruf (SC-3): anonym, sobald die Sitzung geklärt ist;
+  // eingeloggt erst, wenn „Beiträge" (per Klick oder Deep-Link) sichtbar wird — danach
+  // pro Mount nie erneut, auch nicht beim Zurückwechseln. In `pending` kein Abruf.
+  useEffect(() => {
+    const shouldLoad =
+      sessionState === 'anonymous' ||
+      (sessionState === 'authenticated' && activeTab === 'beitraege')
+    if (shouldLoad && !loadStartedRef.current) {
+      loadStartedRef.current = true
+      load(() => activeRef.current)
+    }
+  }, [sessionState, activeTab])
+
   return (
     <div
       className="home-page"
@@ -178,26 +260,103 @@ export default function Dashboard(){
         </div>
       ) : null}
 
-      {/* Eingeloggte: Profil-Hinweis nur bei unvollständigem Profil, die Personenauswahl immer.
-          `PersonSelector` bleibt unverändert. */}
+      {/* Eingeloggte: Tab-Leiste mit dem Standard-Panel „Auswertungen" (D-01…D-05).
+          Anonyme und `pending` sehen diese Leiste nie im DOM (D-12, D-15). */}
       {sessionState === 'authenticated' ? (
-        <div className="home-personal" data-testid="home-personal">
-          {!profile.birth_year ? (
-            <p className="home-profile-hint" data-testid="home-profile-hint">
-              {PROFILE_HINT_MESSAGE}{' '}
-              <Link to="/settings?hinweis=profil">Zum Profil</Link>
-            </p>
+        <>
+          <div
+            className="home-tabs"
+            role="tablist"
+            aria-label="Startseitenbereiche"
+            data-testid="home-tabs"
+            onKeyDown={handleTabKeyDown}
+          >
+            <button
+              type="button"
+              role="tab"
+              ref={tabAuswertungenRef}
+              id="home-tab-auswertungen"
+              className={activeTab === 'auswertungen' ? 'home-tab home-tab-active' : 'home-tab'}
+              aria-selected={activeTab === 'auswertungen' ? 'true' : 'false'}
+              aria-controls="home-panel-auswertungen"
+              tabIndex={activeTab === 'auswertungen' ? 0 : -1}
+              onClick={() => selectTab('auswertungen')}
+            >Auswertungen</button>
+            <button
+              type="button"
+              role="tab"
+              ref={tabBeitraegeRef}
+              id="home-tab-beitraege"
+              className={activeTab === 'beitraege' ? 'home-tab home-tab-active' : 'home-tab'}
+              aria-selected={activeTab === 'beitraege' ? 'true' : 'false'}
+              aria-controls="home-panel-beitraege"
+              tabIndex={activeTab === 'beitraege' ? 0 : -1}
+              onClick={() => selectTab('beitraege')}
+            >Beiträge</button>
+          </div>
+
+          {/* Nur das aktive Panel wird gerendert. Im Panel „Auswertungen": Profil-Hinweis nur bei
+              unvollständigem Profil, die Personenauswahl immer (D-01, D-07), darunter die sieben
+              echten Kachel-Links in Menüreihenfolge — ohne sichtbare Überschrift (D-04). */}
+          {activeTab === 'auswertungen' ? (
+            <section
+              role="tabpanel"
+              id="home-panel-auswertungen"
+              aria-labelledby="home-tab-auswertungen"
+              tabIndex={-1}
+            >
+              <div className="home-personal" data-testid="home-personal">
+                {!profile.birth_year ? (
+                  <p className="home-profile-hint" data-testid="home-profile-hint">
+                    {PROFILE_HINT_MESSAGE}{' '}
+                    <Link to="/settings?hinweis=profil">Zum Profil</Link>
+                  </p>
+                ) : null}
+                <PersonSelector label={PERSON_LABEL} helperText={PERSON_HELPER} />
+              </div>
+              <ul className="home-calc-grid" data-testid="home-calc-grid">
+                {CALCULATOR_KEYS.map((key) => {
+                  // Gesperrt wie `LockedNavEntry` (App.jsx): Ziel genau einmal kodiert, Hinweis
+                  // als Geschwister des Links mit `aria-describedby` — nicht als dessen Kind.
+                  const locked = !profile.birth_year
+                  const hintId = 'home-calc-hint-' + key
+                  return (
+                    <li key={key}>
+                      <Link
+                        className="home-calc-tile"
+                        data-testid={'home-calc-' + key}
+                        to={locked
+                          ? '/settings?hinweis=profil&next=' + encodeURIComponent(targetOf(key))
+                          : targetOf(key)}
+                        {...(locked ? { 'data-locked': 'profil', 'aria-describedby': hintId } : {})}
+                      >
+                        <span className="home-calc-tile-title">{labelOf({ key })}</span>
+                        {CALC_DESCRIPTIONS[key] ? <p>{CALC_DESCRIPTIONS[key]}</p> : null}
+                      </Link>
+                      {locked ? (
+                        <span className="home-calc-lock-hint" id={hintId}>Profil vervollständigen</span>
+                      ) : null}
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
           ) : null}
-          <PersonSelector label={PERSON_LABEL} helperText={PERSON_HELPER} />
-        </div>
+        </>
       ) : null}
 
       {/* Vor der Sitzungsklärung reserviert ein leerer Platzhalter die Höhe der CTA-Zeile, damit
           der Kopfblock ohne Layoutsprung erscheint (44 px Tap-Ziel-Regel). */}
       {sessionState === 'pending' ? <div className="home-head-placeholder" aria-hidden="true" /> : null}
 
+      {/* Anonym: Bestand ohne Panel-Rolle (Markup-Parität). Eingeloggt im Tab „Beiträge":
+          dieselbe Section, ergänzt um die drei Panel-Attribute — Inhalt byte-gleich (SC-2). */}
+      {showList ? (
       <section
         className="home-list"
+        {...(sessionState === 'authenticated'
+          ? { role: 'tabpanel', id: 'home-panel-beitraege', 'aria-labelledby': 'home-tab-beitraege' }
+          : {})}
         data-testid="home-list"
         data-state={listState}
         aria-label="Ausgewählte Beiträge"
@@ -342,6 +501,7 @@ export default function Dashboard(){
           </div>
         ) : null}
       </section>
+      ) : null}
     </div>
   )
 }
