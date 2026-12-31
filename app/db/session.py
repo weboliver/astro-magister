@@ -30,7 +30,9 @@ def _build_database_url() -> str:
 DATABASE_URL = _build_database_url()
 
 # Create engine and sessionmaker
-engine = create_engine(DATABASE_URL, echo=False, future=True)
+# hide_parameters=True keeps SQL bind parameters (password hashes) out of
+# exception messages and tracebacks logged by the auth service.
+engine = create_engine(DATABASE_URL, echo=False, future=True, hide_parameters=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 Base = declarative_base()
 

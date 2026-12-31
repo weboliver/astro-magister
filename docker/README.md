@@ -1,48 +1,55 @@
-<!-- Dies ist die öffentliche Variante dieser Datei für den Spiegel (astro-magister).
-     Die private Fassung liegt im Entwicklungs-Repository; Abweichungen betreffen
-     ausschließlich Verweise auf private Prüfskripte, Lock-Werkzeuge, Testdokumente
-     und Agentenregeln. Der Betriebsteil — Container, Images, Volumes,
-     Besitzverhältnisse, Zertifikate, Ports und die Build-/Update-Einstiege — ist
-     inhaltlich unverändert übernommen. -->
+<!-- Public edition of this guide for the mirror tree. The development repository keeps
+     the fuller original; what differs here are only pointers to private check scripts,
+     lock tooling, test documents and agent rules. Everything an operator needs —
+     containers, images, volumes, ownership, certificates, ports, build/update entry
+     points — carries the same facts as the original, in its own wording. -->
 
-# Docker Setup — Extended Guide
+# Running the stack with Docker: the extended guide
 
-Basic Docker usage is documented in the main [README.md](../README.md).
-This file covers advanced topics: the nginx reverse proxy, Let's Encrypt HTTPS and the non-root
-hardening of the stack.
+The [main README](../README.md) shows the everyday Docker commands. This document goes
+past that: the nginx reverse proxy, TLS certificates from Let's Encrypt, and why the
+containers run without root.
 
-## First start
+## Getting a first stack running
 
-`docker/build.sh` is the only documented entry point for a first start. When `.env` is absent it
-creates the file from `.env.example`:
+Everything starts through `docker/build.sh` — please do not invent a first start of your
+own. The script looks for `.env` and, finding none, writes one from `.env.example`.
+Three properties of that file are worth knowing:
 
-- written atomically (a temporary file in the target directory, then `mv`) and with mode `600`,
-- carrying freshly generated values for `SECRET_KEY`, `DB_PASSWORD` and `ADMIN_PASSWORD`,
-- with the initial admin password printed to the terminal once — and only once.
+- it appears in one atomic step (write to a scratch file in the same directory, then
+  rename over the target) and lands with permissions `600`;
+- `SECRET_KEY`, `DB_PASSWORD` and `ADMIN_PASSWORD` inside it are newly invented on the
+  spot, not copied from anywhere;
+- you see the initial administrator password exactly once, on your terminal. Miss it and
+  you are resetting it.
 
-An existing `.env` is never modified, not even when it still says `CHANGE_ME`.
+A `.env` that already exists is left exactly as it is — even a placeholder value such as
+`CHANGE_ME` survives untouched. You change that file by hand, never the script for you.
 
-Two guards abort instead of writing:
+Two situations make the script stop with exit 1 instead of creating anything:
 
-- `.env` is gone but the volume `docker_postgres_data` still exists: the run ends with exit 1 and the
-  message names the cause plus the two ways out (restore the previous `.env`, or type in the
-  `DB_PASSWORD` you know). Nothing is written and no volume is touched. A second stack is checked
-  against its own volume (`<project>_postgres_data`, see
-  [Second stack](#second-stack-astronex_project_name)).
-- the Docker daemon cannot be reached: the run ends with exit 1 as well, and again nothing is
-  written, because the volume state stays unknown.
+1. There is no `.env`, yet the Postgres volume is already there. The message tells you
+   what happened and how to get out (bring the old `.env` back, or supply the database
+   password you already know). Neither a file nor a volume is touched. With a named
+   second stack the same check looks at that stack's own volume,
+   `<project>_postgres_data` — see [A second stack](#a-second-stack-astronex_project_name).
+2. Docker itself cannot be reached. Again exit 1, again no writes: without the daemon
+   the script simply does not know whether your data volume exists.
 
-`docker/start.sh` and `docker/update.sh` share that helper and behave the same way; `docker/stop.sh`
-creates nothing and stops with exit 1 when there is no `.env`.
+`docker/start.sh` and `docker/update.sh` reuse the same creation helper, so they follow
+the same rules. `docker/stop.sh` never creates a configuration file; called without a
+`.env` it exits 1.
 
-The owner of the checkout must be UID 1000 (`id -u`): the API reads the mode-`600` file through the
-bind mount as UID 1000, so any other owner leaves it unreadable for the API.
+Ownership matters here: the checkout must belong to UID 1000 (check with `id -u`). The
+API process enters through the bind mount as that same UID and reads the `600` file —
+any other owner would make the file unreadable to it.
 
-## Second stack (`ASTRONEX_PROJECT_NAME`)
+## A second stack (`ASTRONEX_PROJECT_NAME`)
 
-Container names, network and volumes are derived from the project name. `ASTRONEX_PROJECT_NAME`
-selects it (default `astronex`), so a second, fully separate stack — for example a throwaway
-environment for a real first start — can run next to the default one:
+One host, two complete stacks — for instance a disposable environment in which you rehearse
+a genuine first start. That works because almost every name in the stack is derived from
+the project name. Set `ASTRONEX_PROJECT_NAME` (its default is `astronex`) and the Compose
+project, the container names, the network and every volume follow:
 
 ```bash
 ASTRONEX_PROJECT_NAME=uat docker/build.sh
@@ -50,7 +57,7 @@ ASTRONEX_PROJECT_NAME=uat docker/start.sh
 ASTRONEX_PROJECT_NAME=uat docker/stop.sh
 ```
 
-The derivation lives in `docker/compose-project.sh` and follows the name as given:
+`docker/compose-project.sh` performs the derivation, literally from the value you pass:
 
 | Object | `astronex` (default) | `uat` |
 |---|---|---|
@@ -60,39 +67,43 @@ The derivation lives in `docker/compose-project.sh` and follows the name as give
 | Postgres volume | `docker_postgres_data` | `uat_postgres_data` |
 | Valkey volume | `docker_valkey_data` | `uat_valkey_data` |
 | Certificate volumes | `docker_letsencrypt_data`, `docker_certbot_webroot` | `uat_letsencrypt_data`, `uat_certbot_webroot` |
+| Log volume | `docker_nginx_logs` | `uat_nginx_logs` |
 
-The default name deliberately keeps the historical `docker_*` volume names — they come from the
-directory name. Switching to `astronex_*` would separate existing installations from their data. A
-non-default name gets its own prefix; otherwise it would mount the default stack's database.
+The default keeps its historical `docker_*` volume names because they grew out of the
+directory name; renaming them to `astronex_*` would orphan every existing installation
+from its data. Any other name gets the prefix treatment instead — otherwise the second
+stack would mount the first one's database by accident.
 
-Both data services run on pinned upstream images, independent of the project name: `db` on
-`postgres:18.7-alpine`, `valkey` on `valkey/valkey:9.2.1-alpine` (AOF enabled, its data on a named
-volume mounted at `/data`).
+The two data services are pinned regardless of the project name: `db` runs
+`postgres:18.7-alpine`, `valkey` runs `valkey/valkey:9.2.1-alpine` with AOF persistence
+on a named volume at `/data`.
 
-Two limits remain:
+Two things the name does **not** move:
 
-- **Ports** are not part of the name: `5433` (Postgres), `80` and `443` (nginx) are fixed. A second
-  stack therefore cannot run in parallel on the same host; use a separate Docker daemon
-  (Docker-in-Docker, another host or VM) for an isolated environment, or change the ports in
-  `docker/docker-compose.yml` first. The same applies to `NETWORK_SUBNET`: two stacks on one host
-  need different subnets.
-- **Image tags** (`astronex-api:dev`, `astronex-nginx:letsencrypt`) stay project-independent. Images
-  are build output, not runtime state; both stacks may use the same image.
+- **Ports.** Postgres listens on `5433`, nginx on `80` and `443`, always. Two stacks
+  therefore cannot live side by side on one host unless you run separate Docker daemons
+  (Docker-in-Docker, a second host, a VM) or change the ports in
+  `docker/docker-compose.yml`. `NETWORK_SUBNET` behaves the same way: two stacks need
+  two different subnets.
+- **Image tags.** `astronex-api:dev` and `astronex-nginx:letsencrypt` are shared build
+  output. Both stacks may use the same image; images are not runtime state.
 
-`ASTRONEX_PROJECT_NAME` belongs in the process environment, not in the `.env`: the scripts pass it
-to Compose as `--project-name` and export the derived values. A line in `.env` would have no effect
-on the project name and would create a second source of truth.
+Keep `ASTRONEX_PROJECT_NAME` in the process environment. The scripts hand it to Compose
+as `--project-name` and export the derived values themselves. A line in `.env` would do
+nothing for the project name and would only install a second, misleading source of truth.
 
-## Compiled extension (`_pysw.so`)
+## The compiled Swiss Ephemeris module (`_pysw.so`)
 
-`_pysw.so` is gitignored, so a fresh clone does not contain it and the API fails at import without it.
-`docker/build.sh` (and `docker/start.sh` / `docker/update.sh`) provide it from the shipped precompiled
-variant before the stack starts: `_pysw_ubuntu.so` on x86-64, `_pysw_arm.so` on aarch64. An existing
-`_pysw.so` — for example from your own `make` in `ext/ext64` — is never overwritten.
+A fresh clone does not contain `_pysw.so` — it is gitignored — and the API dies on
+import without it. `docker/build.sh` (like `start.sh` and `update.sh`) puts the module in
+place from the variants shipped with the tree before anything starts: `_pysw_ubuntu.so`
+on x86-64, `_pysw_arm.so` on aarch64. A module you built yourself, for example with
+`make` inside `ext/ext64`, is never replaced.
 
-## Docker network
+## The Docker network
 
-The stack joins a private bridge network whose name, subnet and IP block come from the `.env`:
+All services share one private bridge. Its name, its subnet and its address block are
+settings in `.env`:
 
 ```bash
 # Docker network name
@@ -103,11 +114,12 @@ NETWORK_SUBNET=172.28.0.0/16
 NETWORK_IP_PREFIX=172.28.0
 ```
 
-Static container IPs are derived from `NETWORK_IP_PREFIX`: `db` `.10`, `valkey` `.11`, `api` `.12`,
-`frontend` `.13`, `wiki-builder` `.14`, `nginx` `.15`. `TRUSTED_PROXIES` for the API follows
-automatically (`<NETWORK_IP_PREFIX>.15`), so rate limiting keeps working when the subnet changes.
+Fixed addresses inside that block go to the services in order: `db` ends in `.10`,
+`valkey` `.11`, `api` `.12`, `frontend` `.13`, `wiki-builder` `.14`, `nginx` `.15`.
+From the prefix the API also derives `TRUSTED_PROXIES` (`<NETWORK_IP_PREFIX>.15`), which
+is what keeps rate limiting honest when you move to another subnet.
 
-Check whether the desired range is already taken:
+Before you choose a range, look at what the host already uses:
 
 ```bash
 docker network ls
@@ -115,75 +127,80 @@ docker network inspect <net> --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}
 ip -4 addr show          # host interfaces (LAN/VPN/Docker bridges)
 ```
 
-If the subnet overlaps, pick a free one (e.g. `10.99.0.0/24` → `NETWORK_IP_PREFIX=10.99.0`) and
-recreate the stack:
+Overlapping ranges will bite later, so pick a free one (say `10.99.0.0/24`, giving
+`NETWORK_IP_PREFIX=10.99.0`) and recreate the stack:
 
 ```bash
 docker/build.sh          # build.sh/start.sh/update.sh derive the IP block from the subnet
 ```
 
-The helper scripts validate that `<NETWORK_IP_PREFIX>.10`–`.15` actually lie inside `NETWORK_SUBNET`
-and abort with a clear message otherwise.
+The scripts double-check that the whole `.10`–`.15` span sits inside `NETWORK_SUBNET`
+and stop with a plain message when it does not.
 
 ---
 
-## Non-root & Ownership
+## Running without root, and who owns what
 
-### Who runs as what
+### Which process runs as which user
 
-`api` and `nginx` run as **UID 1000** — the same numeric user as the owner of this repository on the
-host. The reason is the writable bind mount `../:/workspace`: the API writes
-`app/static/wiki-covers/` and caches into it, and with UID 1000 those files stay yours on the host
-and remain editable without `sudo`. The identity lives only in the Dockerfile (`USER 1000:1000`);
-Compose deliberately has no `user:` key, so `up`, `run` and `exec` cannot drift apart.
+Two services deliberately run as **UID 1000**, the numeric UID of this checkout's owner
+on the host: `api` and `nginx`. The bind mount `../:/workspace` sits at the centre of
+that decision — the API writes cover images and caches into `app/static/wiki-covers/`
+through it, and UID 1000 means those files appear on the host as yours, editable without
+`sudo`. Only the Dockerfiles pin this identity (`USER 1000:1000`); Compose carries no
+`user:` key on purpose, so `up`, `run` and `exec` cannot end up disagreeing about the user.
 
-Measured on 2026-12-02 on the running stack: `valkey-server` runs as **uid 999** — the image
-entrypoint chowns `/data` and drops privileges through `setpriv`, while PID 1 of that container is
-`tini` as root — and the `db` process runs as **uid 70**, the `postgres` user of the alpine image. A
-root main process is left in `frontend` and `wiki-builder` only; their entrypoints (`npm ci` into the
-bind mount, the Vite and build steps) expect it. `npm ci` still deletes and rewrites `node_modules`
-inside the bind mount, but it never writes the lockfile. That is a deliberate deferral, not an
-oversight.
+Measurements on the live stack (2026-12-02) fill in the rest of the picture:
+`valkey-server` itself runs as **uid 999** — its image entrypoint fixes `/data` and drops
+privileges via `setpriv`, while PID 1 in that container stays `tini` under root — and
+the database process runs as **uid 70**, the `postgres` user of the Alpine image. Only
+`frontend` and `wiki-builder` still have a root main process, because their entrypoints
+(`npm ci` into the bind mount, the Vite and wiki build steps) expect one. Even there,
+`npm ci` rewrites `node_modules` inside the mount but never the lockfile. That restraint
+is a conscious postponement, not a gap nobody noticed.
 
-`security_opt: [no-new-privileges:true]` is set for **all six** services — `api`, `nginx`,
-`frontend`, `db`, `valkey` and `wiki-builder`. It prevents setuid/setcap binaries from regaining
-privileges.
+Every one of the six services — `api`, `nginx`, `frontend`, `db`, `valkey`,
+`wiki-builder` — carries `security_opt: [no-new-privileges:true]`, so no setuid or
+setcap binary can climb back to privileges it no longer has.
 
-### One-time cleanup of root-owned artefacts
+### Clearing out root-owned leftovers once
 
-Earlier builds ran the API as root and left root-owned files inside the repository. Delete them
-once instead of `chown`-ing hundreds of files: the wiki covers are regenerated on demand
-(render-on-miss) from the database and are gitignored, so nothing is lost.
+Older builds ran the API as root, and root-owned files may still sit inside the checkout.
+Remove them in one sweep instead of `chown`-ing file by file: the wiki covers are
+rendered again on demand (render-on-miss) from the database and are gitignored, so
+deleting them loses nothing.
 
 ```bash
 sudo rm -rf app/static/wiki-covers
 ```
 
-Optional hygiene for stale bytecode caches left behind by the root API:
+The same goes, optionally, for stale bytecode caches the root-run API left behind:
 
 ```bash
 sudo find app -name __pycache__ -exec rm -rf {} +
 ```
 
-### Read-only rootfs & bytecode cache
+### A read-only root filesystem, and where bytecode goes
 
-`read_only: true` applies to the `api` service only. The other services still need a writable rootfs
-for their entrypoints, so widening the flag is a separate change with its own write-path inventory.
-The flag is **container configuration, not an image layer**: a rebuild alone changes nothing, the
-container has to be recreated, and the documented way to do that is
+`read_only: true` is switched on for the `api` service alone. The remaining services
+still need writable roots for their entrypoints; extending the flag is its own project
+with its own inventory of write paths. Note what the flag is: **container settings, not
+an image layer**. Rebuilding the image changes nothing — the container must be recreated,
+and for that there is exactly one sanctioned command:
 
 ```bash
 docker/build.sh api
 ```
 
-Calling Compose directly is not a supported entry point: it needs the project name and the `.env`
-the scripts already pass, otherwise a second, parallel container set appears. A full-stack call would
-additionally skip the certificate-volume ownership step described under
-[HTTPS with Let's Encrypt](#https-with-lets-encrypt); a service-scoped `api` call has no ownership
-step of its own (`docker/build.sh` skips it for everything that does not involve `nginx`).
+Reaching for Compose directly is unsupported. Such a call lacks the project name and the
+`.env` handling the scripts supply, so instead of operating your stack it would quietly
+spawn a second, parallel set of containers. A whole-stack direct call would also skip
+the certificate-volume ownership repair explained under
+[HTTPS with Let's Encrypt](#https-with-lets-encrypt); a service-scoped `api` call has no
+such step of its own, since `docker/build.sh` runs it only when `nginx` is involved.
 
-The writable paths are declared explicitly — no kernel or Docker default decides whether the process
-can write. Measured need on 2026-11-08, on the recreated container:
+Each writable path is listed expressly — nothing is left to a kernel or Docker default.
+What the recreated container actually needed (measured 2026-11-08):
 
 | Path | Options | Measured need |
 |------|---------|---------------|
@@ -193,30 +210,36 @@ can write. Measured need on 2026-11-08, on the recreated container:
 | `/home/app/.astronex` | `rw,size=8m,mode=0750,uid=1000,gid=1000` | 1 KB (`cfg.ini`, written on the first config read) |
 | `/home/app/.cache` | `rw,size=16m,mode=0700,uid=1000,gid=1000` | 40 KB fontconfig cache, 0 B until the first cache scan (`fc-cache -f` writes 36 KB in 6 files) |
 
-`size=` is an upper bound, not a reservation: tmpfs occupies only what is actually written, so these
-values are headroom against measured demand rather than RAM set aside. The option-string form above
-is the only Compose variant that can carry `uid`/`gid` — the `volumes:` long form rejects both and
-does not appear in `HostConfig.Tmpfs` at all, which is exactly where the hardening check reads it.
+Read `size=` as a ceiling, not a booking: tmpfs grows only with what is really written,
+so these numbers are headroom over measured demand, not memory set aside. The
+option-string spelling above is also the only Compose form able to carry `uid`/`gid` —
+the `volumes:` long form rejects both and does not show up in `HostConfig.Tmpfs` at all,
+which is precisely where the hardening check looks.
 
-**Volatile `~/.astronex`.** The directory is empty after every restart, by design. `cfg.ini` is
-rewritten on the first config read (`astronex/config.py`, `read_config` → `conf.write()`), and
-`charts.db`/`customloc.db` never appear in web operation because `app/services/astro_env.py`
-replaces `astronex.database.connect` with a no-op adapter. Losing it costs nothing that cannot be
-regenerated. An operator who needs durable data has to switch that path to a named volume **and** add
-an ownership step to `docker/build.sh` — the same mechanism the certificate volumes use, see below.
+**About `~/.astronex` being empty.** That emptiness is intended, restart after restart.
+`cfg.ini` is written anew on the first configuration read (`astronex/config.py`,
+`read_config` → `conf.write()`), while `charts.db` and `customloc.db` never occur during
+web operation because `app/services/astro_env.py` swaps `astronex.database.connect` for
+a no-op adapter. Whatever vanishes can be regenerated, so losing it costs nothing. An
+operator who wants that directory to persist must put it on a named volume **and** add
+an ownership step to `docker/build.sh` — the same pattern the certificate volumes use,
+described below.
 
-**`~/.cache` is not optional.** fontconfig writes its per-user cache on the first scan; without the
-mount it reports `Fontconfig error: No writable cache directories` on every scan. The container keeps
-running (exit 0), so the line is easy to overlook in a busy log.
+**`~/.cache` earns its keep.** fontconfig insists on a writable per-user cache from its
+first scan onward; without the mount every scan complains
+`Fontconfig error: No writable cache directories`. The container itself keeps running
+(exit 0), which makes the line easy to miss in a noisy log.
 
-**Bytecode stays out of the repository.** `PYTHONPYCACHEPREFIX=/tmp/pycache` is set in
-`docker/api.Dockerfile` — an image property, not a Compose `environment:` entry, so `docker inspect`
-and `printenv` cannot disagree. The mirror lives on the `/tmp` tmpfs; the bind-mounted repository
-stays bytecode-free even though it remains writable for covers and caches.
+**Bytecode belongs in tmpfs, not in the checkout.** `PYTHONPYCACHEPREFIX=/tmp/pycache`
+is baked into `docker/api.Dockerfile` — an image property, so `docker inspect` and
+`printenv` cannot tell different stories. The mirror lives on the `/tmp` tmpfs; the
+bind-mounted tree stays free of bytecode even though it remains writable for covers
+and caches.
 
-`PYTHONDONTWRITEBYTECODE` is deliberately **not** set: it wins against any prefix (measured: both set
-→ 0 `.pyc`, prefix alone → 72), which would turn the requirement into a sham check — no bytecode
-anywhere instead of bytecode in a tmpfs. Verify the environment with:
+`PYTHONDONTWRITEBYTECODE` is consciously **not** set: it beats any prefix (measured with
+both set → 0 `.pyc` files; with the prefix alone → 72), and setting it would turn
+"bytecode in tmpfs" into "no bytecode anywhere" — a sham instead of the requirement.
+Check the environment like this:
 
 ```bash
 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' astronex-api | grep PYTHON
@@ -224,12 +247,13 @@ docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' astronex-api | gre
 # PYTHONDONTWRITEBYTECODE has to be ABSENT — otherwise no bytecode is produced at all
 ```
 
-**One-time cleanup of bytecode in the working tree.** Host-side runs of the local `.venv` (Python
-3.12) left `__pycache__` directories and `.pyc` files in the repository. The container also runs
-Python 3.12.3 since Phase 48 (`ubuntu:24.04`), so the version no longer tells them apart — it never
-writes or reads them because `PYTHONPYCACHEPREFIX` redirects the cache into the tmpfs. Delete them
-once — the prune paths are mandatory, without them these two commands would wipe `.venv` and every
-`node_modules`:
+**Removing bytecode from the working tree.** Host-side runs of the local `.venv`
+(Python 3.12) sprinkled `__pycache__` directories and `.pyc` files through the tree.
+Telling those apart from container output is impossible by version alone — the container
+also runs Python 3.12.3 (`ubuntu:24.04`, since Phase 48) — but the prefix above means
+the container neither reads nor writes them. Delete the host artefacts once; the prune
+paths in these commands are mandatory, because without them the commands would take
+`.venv` and every `node_modules` with them:
 
 ```bash
 # Repository-wide; .venv and node_modules must stay pruned or the command destroys the local environment
@@ -238,30 +262,34 @@ find . -path ./.venv -prune -o -path '*/node_modules' -prune -o -name __pycache_
 find . -name '*.pyc' -not -path './.venv/*' -not -path '*/node_modules/*' -delete
 ```
 
-The removed files were `cpython-312` artefacts of the host `.venv` (measured 2026-11-08: 6
-directories, 38 files, 1.3 MB); the next host-side import recreates whatever it needs.
+What disappears that way is `cpython-312` output of the host `.venv` (measured
+2026-11-08: 6 directories, 38 files, 1.3 MB); the next host-side import simply rebuilds
+what it needs.
 
-**Optional extra hardening.** `noexec`, `nosuid` and `nodev` can be appended to the tmpfs options.
-They are deliberately **not** part of the default: they are additional hardening outside the scope of
-this change, and `noexec` can surprise third-party tooling that stages an executable in `/tmp`.
+**Optional, stricter mounts.** Appending `noexec`, `nosuid` and `nodev` to the tmpfs
+options is possible. That goes beyond the default on purpose: the extra hardening sits
+outside this change's scope, and `noexec` can ambush third-party tooling that stages an
+executable in `/tmp`.
 
-### Ownership of the certificate volumes
+### Certificate volumes: fixing their ownership
 
-Both certificate volumes stay named volumes and keep their content; only their ownership is set to
-the container user. They carry explicit `name:` keys in `docker/docker-compose.yml` and follow the
-same prefix rule as the other volumes: `docker_letsencrypt_data` / `docker_certbot_webroot` for the
-default stack, `<project>_letsencrypt_data` / `<project>_certbot_webroot` for a second stack (see
-"Second stack" above).
+Both certificate volumes remain named volumes with their contents intact; only the
+ownership is aligned with the container user. Explicit `name:` keys in
+`docker/docker-compose.yml` tie them to the same prefix rule as every other volume:
+`docker_letsencrypt_data` and `docker_certbot_webroot` for the default stack,
+`<project>_letsencrypt_data` and `<project>_certbot_webroot` for a second one (see
+"A second stack" above).
 
-`docker/build.sh` repairs that ownership idempotently **before** the containers start, and skips the
-step for service-scoped calls that do not involve `nginx` (for example `docker/build.sh api`). The
-repair always runs `chown -R 1000:1000` and prints `[build] <volume>: setze Ownership auf 1000:1000`
-per volume — checking the volume root's UID alone missed half-repaired volumes, where `live/` and
-`archive/` were still root-owned.
+`docker/build.sh` performs that repair, idempotently, **before** any container starts.
+A call scoped to a service other than `nginx` (say `docker/build.sh api`) skips the step,
+because it has no nginx to prepare for. The repair itself always runs `chown -R 1000:1000`
+and announces each volume (`[build] <volume>: setze Ownership auf 1000:1000`). Checking
+only the volume root's UID would miss the half-repaired case where `live/` and
+`archive/` still belong to root.
 
-Emergency manual repair — same image, same mechanism, only if `docker/build.sh` is not an option
-(the default stack; with `ASTRONEX_PROJECT_NAME` set, replace the volume names with
-`<project>_letsencrypt_data` / `<project>_certbot_webroot`):
+If you ever must repair by hand — same image, same mechanism, only when `docker/build.sh`
+is not an option (shown for the default stack; with `ASTRONEX_PROJECT_NAME` set, swap in
+the `<project>_` volume names):
 
 ```bash
 docker run --rm -u 0 --mount type=volume,source=docker_letsencrypt_data,target=/mnt,volume-nocopy \
@@ -270,124 +298,171 @@ docker run --rm -u 0 --mount type=volume,source=docker_certbot_webroot,target=/m
   --entrypoint chown astronex-nginx:letsencrypt -R 1000:1000 /mnt
 ```
 
-`volume-nocopy` is not decoration: without it Docker resets the root metadata of an **empty** named
-volume to the metadata of the container path on every mount, so the repair would be invisible and
-not idempotent. On a filled volume (production) that reset does not happen anyway — there the repair
-is needed as before.
+`volume-nocopy` carries weight here: without it, Docker resets an **empty** named
+volume's root metadata to that of the container path on every mount, and the repair
+would neither show nor stick. On a filled production volume that reset does not happen,
+but the repair is needed there just the same.
 
-`docker/update.sh` and `docker/start.sh` do **not** repair the ownership; they only pull, rebuild and
-recreate. After a pure update run the ownership stays correct only because `docker/build.sh` set it
-earlier. If it is missing, nginx aborts in production mode with
-`[nginx] FEHLER: /etc/letsencrypt ist nicht schreibbar (Volume-Ownership nicht 1000:1000)` instead of
-silently serving HTTP only. The remedy is `docker/build.sh`.
+Neither `docker/update.sh` nor `docker/start.sh` repairs this ownership — they pull,
+rebuild and recreate, nothing more. After a pure update the ownership is right only
+because an earlier `docker/build.sh` run set it. When it is wrong, production nginx
+refuses to start with
+`[nginx] FEHLER: /etc/letsencrypt ist nicht schreibbar (Volume-Ownership nicht 1000:1000)`
+instead of quietly downgrading to HTTP. The cure is `docker/build.sh`.
 
-### Rollout prerequisites on an existing host
+### Rolling this out on a host that already runs the stack
 
-1. The owner of this repository must be UID 1000 — check with `id -u`. Otherwise the API cannot write
-   into the bind mount.
-2. The **first** run after this change goes through `docker/build.sh`, not through
-   `docker/update.sh` and not through `docker/start.sh`: only `build.sh` repairs the volume
-   ownership.
+1. Confirm the checkout belongs to UID 1000 (`id -u`). Any other owner and the API
+   cannot write into the bind mount.
+2. Make the **first** run after this change a `docker/build.sh` run — not `update.sh`,
+   not `start.sh`. Only `build.sh` repairs the volume ownership.
 
-Afterwards, once, inside the running container and against the real certificate inventory:
+Afterwards, once, inside the running container and against the real certificate
+inventory:
 
 ```bash
 docker exec -it astronex-nginx certbot renew --dry-run
 ```
 
-If that reports `Another instance of Certbot is already running.`, the entrypoint's renewal loop
-held the lock (`/var/lib/letsencrypt/.certbot.lock`) at that moment — the loop's first check runs
-about a minute after container start. Retry a moment later; it is not a permissions problem.
+Should that answer `Another instance of Certbot is already running.`, the entrypoint's
+renewal loop held the lock (`/var/lib/letsencrypt/.certbot.lock`) at that moment — its
+first pass runs roughly a minute after container start. Wait a moment and retry; this
+is not a permissions problem.
 
-That path cannot be verified on a development host — there is no certificate inventory here, and
-issuing a real certificate is off limits for rate-limit reasons.
+This path cannot be exercised on a development host: there is no certificate inventory
+here, and issuing real certificates is off-limits for rate-limit reasons.
 
-### Certificate renewal
+### How certificates renew themselves
 
-Renewal no longer uses `crond`. Busybox `crond` cannot run jobs as a non-root user (measured:
-`Permission denied` for a root-owned crontab, silently ignored jobs for a user-owned one, and
-`can't set groups` for a root-owned world-readable one, because `initgroups()` needs `CAP_SETGID`).
-The nginx entrypoint starts a background loop instead:
+`crond` no longer does the renewing. Busybox `crond` cannot run jobs as a non-root user
+— measured: a root-owned crontab earns `Permission denied`, a user-owned one has its
+jobs silently ignored, and a root-owned world-readable one fails with
+`can't set groups` because `initgroups()` needs `CAP_SETGID`. A background loop in the
+nginx entrypoint takes its place:
 
 ```sh
 ( sleep 60; while :; do /usr/local/bin/certbot-renew.sh || true; sleep 43200; done ) &
 ```
 
-The first `certbot renew` runs about a minute after container start, then every 12 hours.
-The lead-in matters: with the 12-hour sleep first, a container recreated more often than
-every 12 hours (`docker/build.sh --force-recreate`) would never reach its first renewal.
-The minute of grace keeps `exec nginx` ahead of the loop's `--deploy-hook 'nginx -s reload'`,
-which needs the master to exist already.
+So the first `certbot renew` fires about a minute after the container comes up, then
+every 12 hours. The short lead-in is load-bearing: with the 12-hour sleep first, a
+container recreated more often than that (`docker/build.sh --force-recreate`) would
+never reach a first renewal. The minute of grace also keeps `exec nginx` ahead of the
+loop's `--deploy-hook 'nginx -s reload'`, which presupposes a running master.
 
-The loop only starts when `LETSENCRYPT_DOMAINS` and `LETSENCRYPT_EMAIL` are set. Its log is
-`/var/log/certbot-renew.log` and belongs to the container user (UID 1000), because the file is
-created in the image *before* the recursive `chown`. Read it with:
+The loop starts only when both `LETSENCRYPT_DOMAINS` and `LETSENCRYPT_EMAIL` are set.
+Its log, `/var/log/certbot-renew.log`, belongs to the container user (UID 1000) because
+the file is created in the image *before* the recursive `chown`. Read it with:
 
 ```bash
 docker exec -it astronex-nginx tail -n 50 /var/log/certbot-renew.log
 ```
 
-### Binding ports 80 and 443
+### Binding the privileged ports 80 and 443
 
-nginx binds the privileged ports via the sysctl `net.ipv4.ip_unprivileged_port_start=0`, set
-explicitly in `docker/docker-compose.yml` and valid only inside the container's network namespace.
-Do not rely on the kernel default: without that Compose key `HostConfig.Sysctls` is `null`, and the
-binding would hang off a Docker daemon default instead of this repository's Compose file.
+To let nginx bind ports below 1024 without a root process, the Compose file sets the
+sysctl `net.ipv4.ip_unprivileged_port_start=0` explicitly — valid only inside the
+container's network namespace. Trusting the kernel default would be fragile: without
+the Compose key, `HostConfig.Sysctls` comes back `null` and the binding would rest on
+whatever default the Docker daemon happens to carry, not on this repository's Compose
+file.
 
-`cap_add: [NET_BIND_SERVICE]` is declared because the requirements ask for it literally. For a
-non-root process under `no-new-privileges` it acts only as the bounding set — the effective
-capability set stays empty (measured: `CapEff=0`). `setcap` is deliberately **not** used: under
-`no-new-privileges` the kernel ignores file capabilities, and without `cap_add` `execve` would fail
-on top of that.
+`cap_add: [NET_BIND_SERVICE]` is declared because the requirements state it literally.
+For a non-root process under `no-new-privileges` it acts purely as the bounding set —
+the effective capability set remains empty (measured: `CapEff=0`). `setcap` is therefore
+deliberately **not** used: the kernel ignores file capabilities under
+`no-new-privileges`, and without `cap_add` the `execve` would fail on top of that.
 
-### How the hardening is verified
+### Verifying the hardening
 
-The maintainer's local check run verifies all of the above mechanically — `ReadonlyRootfs`, the five
-tmpfs options, both write probes and the bytecode prefix — and is the automated evidence for the
-container-hardening requirements. It lives in the private repository this tree is mirrored from.
+The maintainers' local check run verifies all of the above mechanically — `ReadonlyRootfs`,
+the five tmpfs options, both write probes and the bytecode prefix — and stands as the
+automated evidence for the container-hardening requirements. It lives in the private
+repository this tree is mirrored from.
 
-Its exit contract: `0` — all checks green; `1` — at least one deviation; `2` — the check is not
-possible at all (Docker unreachable, a service was never created, or nginx deliberately runs HTTP
-only).
+Its exit contract: `0` — every check green; `1` — at least one deviation; `2` — the
+check cannot run at all (Docker unreachable, a service never created, or nginx
+deliberately HTTP-only).
 
-The target state is `DEBUG=true` with mkcert certificates. Without a certificate the nginx entrypoint
-renders the HTTP template only, and the check stops with exit code `2` — `Server` header and HTTPS
-health cannot be measured then.
+The target state is `DEBUG=true` with mkcert certificates. Without a certificate the
+nginx entrypoint renders the HTTP template only, and the check stops with exit code `2` —
+`Server` header and HTTPS health cannot be measured then.
+
+### Logs, privacy and how long they live
+
+nginx writes access and error logs as files below `/var/log/nginx`, on the named volume
+`docker_nginx_logs`
+(or `<project>_nginx_logs` for a second stack). What lands in the access log is the
+complete client IP address, ISO time, method, path without query string, status, bytes
+sent, referer and user agent; `X-Forwarded-For` is not among the fields. The error log
+keeps nginx's stock format and may therefore carry the full request URL, query
+parameters included, for error and rate-limit entries. A daily
+`logrotate` inside the nginx container removes the files after at most 90 days. Behind
+it stands a `find` fallback in the entrypoint that deletes aged rotated files when
+logrotate itself did not run; rotation recreates the active files
+(`create 0644 1000 1000`) and retries a failed reopen before reporting failure — and if
+reopening keeps failing, the loop warns and retries hourly until it succeeds. Keep the
+`docker_nginx_logs` volume (or `<project>_nginx_logs`) out of long-term backups: a backup
+would stretch the 90-day retention beyond its limit.
+
+The API's own access-log shape comes from `docker/uvicorn-log-config.json`, which
+`docker/docker-compose.yml` hands to both Uvicorn invocations via `--log-config`. Time,
+method, path without query and status make it into those lines; a client address does
+not. The formatter is `app/access_log.py`. One wrinkle: the logging configuration in
+`alembic.ini` currently switches the `uvicorn.access` logger off at startup, so
+`docker logs` shows no Uvicorn access lines; with `LOG_LEVEL=DEBUG` the application
+writes its own request lines — again without address or query.
+
+Certificate renewal logging sits outside Docker's log rotation entirely:
+`/var/log/certbot-renew.log` is container-local, outside the `json-file` 50 MB cap and
+not size-rotated; certbot's own `/var/log/letsencrypt/letsencrypt.log` rotates through
+its internal handler; container recreation loses both.
+
+On top of that, all six services log through Docker's `json-file` driver with
+`max-size: 10m` and `max-file: "5"` — size-based rotation, no age limit, 50 MB per
+service. Apart from the nginx files these container logs hold no client IPs. Every
+logging and log-volume change, the nginx files included, takes effect only after
+`docker/build.sh --force-recreate`.
+
+To inspect the configuration, look at `HostConfig.LogConfig` via `docker inspect`;
+read log files filtered, never in full.
 
 ---
 
-## Dependencies
+## Dependencies: two ecosystems, two locks
 
-Two ecosystems, two locks, one rule: every lock is generated and checked by a script, never edited by
-hand.
+One rule governs both sides: locks are generated and checked by scripts, never edited
+by hand.
 
 ### Python
 
-`requirements.txt` is the intent list: human-authored, `>=` lower bounds, three entries without a
-version, and deliberately no `--require-hashes` (rejected in the milestone requirements). It is no
-longer what the image installs.
+`requirements.txt` states intent — hand-written `>=` lower bounds, three entries with no
+version at all, and deliberately no `--require-hashes` (the milestone requirements
+rejected it). The image no longer installs from that file.
 
-`requirements.lock.txt` is the truth: 84 exact `name==version` pins, the only version source the api
-image installs from. Never edit it by hand — it is produced and checked by the maintainers' lock
-tooling in the private repository this tree is mirrored from. The generator runs `pip-compile` in a
-throwaway `ubuntu:24.04` container and keeps the existing pins as a `--constraint`, so a plain re-run
-cannot silently bump anything. A targeted bump raises the lower bound in `requirements.txt` for
-exactly one package, regenerates the lock and reviews the diff; a full sweep is a deliberate step of
-its own, not a routine one. A change to `requirements.txt` that excludes an existing pin ends with
-exit `1`, in the generator as well as in the checker, until one of the two upgrade switches is used.
+`requirements.lock.txt` is the binding truth now: 84 exact `name==version` pins, the
+single version source the API image installs from. Hands off by hand — the maintainers'
+lock tooling in the private repository this tree is mirrored from produces and checks
+it. That generator runs `pip-compile` inside a throwaway `ubuntu:24.04` container and
+feeds the existing pins back as a `--constraint`, so an ordinary re-run cannot silently
+lift anything. A targeted bump raises the lower bound in `requirements.txt` for exactly
+one package, regenerates the lock, and the diff gets reviewed; a sweeping upgrade is a
+deliberate act of its own, not routine maintenance. A `requirements.txt` change that
+would exclude a pin a lock still carries ends with exit `1` — in the generator as in the
+checker — until one of the two upgrade switches is used.
 
-The checker compares in both directions — pin format, every requirement name has a pin, byte-identical
-re-creation, `pip freeze` of the image against the lock with the two apt names excluded — and shares
-the `--constraint` mechanics with the generator.
+The checker looks from both directions: pin format, a pin for every requirement name,
+byte-identical re-creation, and `pip freeze` of the image set against the lock with the
+two apt names left out. Generator and checker share the `--constraint` mechanics.
 
-`PyGObject` and `pycairo` are deliberately not in the lock: they come from apt via
-`--system-site-packages` (`/usr/lib/python3/dist-packages`). Without them the API does not start,
-because `astronex/config.py:3-5` imports `Gtk`/`Gdk` at module level. The checker matches them by
-name, prints their versions and never compares them.
+`PyGObject` and `pycairo` stay out of the lock on purpose: they arrive via apt through
+`--system-site-packages` (`/usr/lib/python3/dist-packages`). Without them the API will
+not start, since `astronex/config.py:3-5` imports `Gtk`/`Gdk` at module level. The
+checker matches them by name, prints their versions and never compares them.
 
 ### npm
 
-Adding or changing a frontend dependency is a three-step change against the locked install:
+Touching a frontend dependency takes three steps against the locked install:
 
 ```bash
 cd app/frontend
@@ -396,60 +471,68 @@ npm install --package-lock-only <package>   # host: update package.json + packag
 docker/build.sh frontend --force-recreate
 ```
 
-Measured on 2026-11-18/19: `app/frontend/node_modules` is owned by `root:root` (the container's
-`npm ci` writes it into the bind mount), so a host `npm install <package>` without
-`--package-lock-only` cannot write there (measured: a `touch` inside the directory fails with
-`Permission denied`). `--package-lock-only` keeps the host run to the two files it is supposed to
-touch.
+Measurements from 2026-11-18/19 explain the middle step: `app/frontend/node_modules`
+belongs to `root:root` (the container's `npm ci` writes it into the bind mount), so a
+plain host `npm install <package>` cannot write there — a test `touch` inside the
+directory fails with `Permission denied`. The `--package-lock-only` flag confines the
+host run to the two files it is meant to touch.
 
-The `--force-recreate` is not optional: a plain `docker/build.sh frontend` leaves a container whose
-Compose configuration did not change running, so `npm ci` does not run again. `docker/build.sh` passes
-the flag through to `up -d`, the same mechanism the mkcert flow documents. `npm ci` reads
-`package-lock.json` only, never writes it, and aborts when `package.json` and the lock are out of sync;
-measured on 2026-11-23 in `node:24-alpine`: `added 179 packages, and audited 180 packages in 6s`,
+Skipping `--force-recreate` is equally pointless: a plain `docker/build.sh frontend`
+leaves a container whose Compose configuration did not change untouched, so `npm ci`
+never runs again. `docker/build.sh` simply forwards the flag to `up -d` — the same
+mechanism the mkcert flow below relies on. `npm ci` reads `package-lock.json` only,
+never writes it, and aborts when `package.json` and the lock disagree; measured
+2026-11-23 in `node:24-alpine`: `added 179 packages, and audited 180 packages in 6s`,
 `node_modules` 82 MB (`du -sm`).
 
-There is deliberately **no** guard and **no** named volume for `node_modules`. Both would introduce
-exactly the stale class this phase removes: a guard needs its own trust decision, and a named volume
-would survive a lock change with old packages inside. Because `npm ci` deletes `node_modules` on every
-start, recreating the container after a lock commit is mandatory rather than cosmetic.
+There is, on purpose, **no** guard and **no** named volume for `node_modules`. Either
+would reintroduce exactly the stale class this work removes: a guard needs its own
+trust decision, and a named volume would outlive a lock change with outdated packages
+inside. Since `npm ci` wipes `node_modules` on every start, recreating the container
+after a lock commit is mandatory rather than cosmetic.
 
-### Audit
+### The dependency audit
 
-The dependency audit is part of the maintainers' local gate: exit `0` green, exit `1` at least one
-finding (lines prefixed `python:`/`npm:`), exit `2` precondition missing. The Python section audits
-the image's site-packages in a throwaway container. The npm section runs the full `npm audit` — dev
-dependencies included — against the checked-in locks of both npm trees, `app/frontend` and `app/wiki`.
-There are no advisory exceptions: every reported vulnerability turns the gate red. The audit scope is
-documented in the private repository this tree is mirrored from.
+The dependency audit belongs to the maintainers' local gate: exit `0` means green,
+exit `1` at least one finding (reported lines start with `python:` or `npm:`), exit `2`
+a missing precondition. Python-side, the audit inspects the image's site-packages in a
+throwaway container. The npm side runs the complete `npm audit` — development
+dependencies included — against the checked-in locks of both npm trees,
+`app/frontend` and `app/wiki`. One named exception is carved out and printed on every
+run: `pillow` 13.0.0 under `CVE-2026-137940`, for which no patched release exists yet.
+Anything else the audit reports still turns the gate red. The audit's scope is documented in
+the private repository this tree is mirrored from.
 
 ---
 
 ## HTTPS with Let's Encrypt
 
-Requires:
+Prerequisites:
+
 - `LETSENCRYPT_DOMAINS=example.com,www.example.com`
 - `LETSENCRYPT_EMAIL=admin@example.com`
 - Ports 80 and 443 publicly reachable
-- Domain resolving to this host (not `localhost`/`.local`)
+- A domain that resolves to this host (not `localhost`/`.local`)
 
-First start with HTTPS:
+For the first HTTPS start:
+
 ```bash
 docker/build.sh nginx
 ```
 
-`docker/build.sh` is the documented entry point: it builds, repairs the ownership
-of both certificate volumes and only then starts the service. Calling Compose directly would skip
-the ownership step — exactly the failure mode described under
-[Non-root & Ownership](#non-root--ownership).
+That script is the documented way in: it builds, repairs the ownership of both
+certificate volumes, and only then starts the service. A direct Compose call would
+skip the ownership step — precisely the failure mode laid out under
+[Running without root](#running-without-root-and-who-owns-what).
 
-Certificates persist in Docker volumes and are reused on subsequent starts.
+Certificates live on in Docker volumes and are reused whenever the stack starts.
 
 ---
 
-## Local HTTPS (development)
+## Local HTTPS for development
 
-With `DEBUG=true`, the nginx container uses local mkcert certificates instead of Let's Encrypt.
+With `DEBUG=true` the nginx container serves mkcert certificates of its own making
+instead of Let's Encrypt ones:
 
 ```bash
 mkdir -p docker/certs
@@ -459,13 +542,14 @@ mkcert -key-file docker/certs/yourserver.local-key.pem \
 docker/build.sh nginx --force-recreate
 ```
 
-Run these commands from the repository root: `docker/build.sh` resolves its own paths, and the
-mkcert files live under `docker/certs`. The `--force-recreate` flag is required here — a rebuild
-produces the same image hash, so a plain restart would see no change and keep the container whose
-`default.conf` was rendered from the *old* certificates. Recreating it runs the entrypoint again and
-picks up the freshly generated mkcert files.
+Run these from the repository root: `docker/build.sh` resolves its own paths, and the
+mkcert files belong under `docker/certs`. `--force-recreate` is required here — a plain
+rebuild yields the same image hash, so a mere restart would keep serving from the
+container whose `default.conf` was rendered from the *old* certificates. Recreating it
+runs the entrypoint again and picks up the freshly generated mkcert files.
 
-Required `.env` values:
+The `.env` values this mode needs:
+
 ```bash
 DEBUG=true
 DEV_HTTPS_HOSTS=yourserver.local localhost
@@ -477,37 +561,75 @@ VITE_ALLOWED_HOSTS=localhost,127.0.0.1,yourserver.local
 BASE_URL=https://yourserver.local
 ```
 
-With `DEBUG=true` the canonical `apex → www` redirect blocks from the templates are not rendered,
-so a local host like `astro-magister.local` is served directly instead of being 301-redirected to
-the production domain. In production the redirect target comes from `NGINX_CANONICAL_HOST`
-(default `www.astro-magister.de`), the matched hosts from `NGINX_CANONICAL_SOURCES`
-(default `astro-magister.de`).
+Under `DEBUG=true` the canonical `apex → www` redirect blocks from the templates are
+not rendered, so a local name like `astro-magister.local` is served directly instead of
+being 301-redirected to the production domain. In production the redirect target comes
+from `NGINX_CANONICAL_HOST` (default `www.astro-magister.de`) and the matched hosts
+from `NGINX_CANONICAL_SOURCES` (default `astro-magister.de`).
 
-The mkcert CA must be trusted in the browser (run on host, not in container).
-If cert files are missing, nginx starts with HTTP only in dev mode.
+Trust the mkcert CA in your browser (on the host, not in the container). Missing
+certificate files mean nginx starts with HTTP only in dev mode.
 
 ---
 
 ## Migration notes
 
-- Migrations run only on empty tables by default (`MIGRATE_IF_EMPTY_ONLY=1`, `FORCE_MIGRATIONS=0`).
-- Users are seeded from `~/.astronex/users.db` only if `SEED_USERS=1`.
-- Locations are seeded from `astronex/db/local.db` only if `SEED_LOCATIONS=1`.
-- These values are fixed in the `environment:` block of `docker/docker-compose.yml` — a shell prefix
-  in front of a command never reaches the container. To force a migration, temporarily set
-  `FORCE_MIGRATIONS` to `"1"` in that block, run `docker/build.sh api`, then revert the value and run
-  `docker/build.sh api` once more. For a schema-only start, do the same with `SEED_USERS` and
-  `SEED_LOCATIONS` set to `"0"`.
+- By default migrations touch empty tables only (`MIGRATE_IF_EMPTY_ONLY=1`,
+  `FORCE_MIGRATIONS=0`).
+- The seed import for users reads `~/.astronex/users.db`, and only when `SEED_USERS=1`.
+- Locations likewise come from `astronex/db/local.db`, only when `SEED_LOCATIONS=1`.
+- All three values are pinned inside the `environment:` block of
+  `docker/docker-compose.yml`; prefixing a shell command with them never reaches the
+  container. Forcing a migration therefore means: set `FORCE_MIGRATIONS` to `"1"` there
+  temporarily, run `docker/build.sh api`, put the value back, and run
+  `docker/build.sh api` once more. A schema-only start follows the same pattern with
+  `SEED_USERS` and `SEED_LOCATIONS` set to `"0"`.
 
-### Upgrading 1.2 → 1.3
+### Upgrading from 1.2 to 1.3
 
-Release 1.3 switches both data services in one step: the database moves to `postgres:18.7-alpine`
-with its new `/var/lib/postgresql` mount, and the token store moves to
-`valkey/valkey:9.2.1-alpine` on a fresh, empty volume. That is a maintenance window, not an `up -d`
-on the running stack. The binding order — your own backup, `docker/pg-upgrade.sh dump`,
-`docker/pg-upgrade.sh apply`, `docker/build.sh`, cleanup, verification —, the `PG_VERSION` guard
-that refuses to start a 1.2 volume against the new stack, and the way back are documented step by
-step in [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md#upgrading-12--13). Two one-time losses are
-deliberate: the token blacklist of the pre-Valkey store (tokens revoked there stay valid until they
-expire; refresh-token revocation lives in PostgreSQL and is unaffected), and the store's old data
-volume, which is not reused — the new store starts empty.
+Release 1.3 replaces both data services in a single move: the database switches to
+`postgres:18.7-alpine` mounted at its new `/var/lib/postgresql`, and the token store
+switches to `valkey/valkey:9.2.1-alpine` on a brand-new, empty volume. Plan a maintenance
+window for that — it is not an `up -d` over a running stack. Every step in its binding
+order (your own backup, `docker/pg-upgrade.sh dump`, `docker/pg-upgrade.sh apply`,
+`docker/build.sh`, cleanup, verification), the `PG_VERSION` guard that keeps a 1.2 volume
+away from the new stack, and the route back are written out in
+[docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md#upgrading-12--13). Two one-time losses are
+deliberate: the JWT blacklist of the pre-Valkey store (tokens revoked there remain valid
+until they expire; refresh-token revocation lives in PostgreSQL and is untouched by the
+move), and the token store's old data volume, which the new store does not reuse — it
+starts empty.
+
+Once the update is done, confirm the stack reports release 1.3: the health endpoint's
+`version` field has to contain `"1.3"` (the full procedure:
+[docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md#upgrading-12--13)):
+
+```bash
+curl -fsS https://<your-host>/api/health | grep -E '"version":\s*"1\.3"'
+```
+
+### Upgrading from 1.3 to 1.4
+
+1.4 keeps the running stack where it is — no data-service replacement — and the upgrade
+path works from 1.3 just as it does from 1.3.1. Your own backup comes first. Then
+recreate the stack through `docker/build.sh`; only that recreation switches on the daily
+nginx log rotation (full client IP in the access and error logs, files deleted after at
+most 90 days). The two thinking-block migrations
+(`20261228_thinking_blocks`, `20261228_thinking_blocks_unique`) apply themselves when
+the API starts, existing databases included — nothing manual there. Rebuild the wiki
+afterwards so the new cover URLs (render version 4) resolve again, and enter both
+privacy texts into the CMS, the log text and the thinking-block addendum. One warning
+about going backwards: a password converted to Argon2id at its next successful login is
+illegible to older releases, so after a downgrade those accounts need a password reset.
+[docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md#upgrading-13--14) documents the complete
+procedure step by step.
+
+Finally, check that the stack now reports release 1.4: the health endpoint's `version`
+field must contain `"1.4"`:
+
+```bash
+curl -fsS https://<your-host>/api/health | grep -E '"version":\s*"1\.4"'
+```
+
+
+

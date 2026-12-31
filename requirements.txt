@@ -6,6 +6,7 @@ configobj>=4.4.0
 
 # Timezone support
 pytz>=2023.3
+tzdata>=2026.6
 
 # Interactive Python shell
 ipython>=0.8.1
@@ -24,7 +25,7 @@ fastapi>=0.165.0,<1
 uvicorn[standard]>=0.55.0,<1
 pydantic>=2.14.4,<3
 httpx>=0.25.0  # required for FastAPI TestClient
-mistralai>=1.0.0  # Mistral AI chat completions SDK
+mistralai>=2  # Mistral AI chat completions SDK
 timezonefinder>=6.0.0
 
 # Caching helper for TTL + max-size eviction
@@ -35,7 +36,8 @@ redis>=5.0.0
 Pillow>=10.0.0
 
 # Authentication
-passlib[bcrypt]>=1.7.4
+pwdlib[argon2,bcrypt]>=0.3.0
+bcrypt>=5.1.0
 PyJWT>=2.15.1
 fastapi-users>=15.0.4
 fastapi-users-db-sqlalchemy>=7.0.0

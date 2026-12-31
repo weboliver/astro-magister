@@ -49,6 +49,13 @@ export const pages = {
     access: 'profile',
     shell: 'panel',
   },
+  combinTransite: {
+    path: '/combin-transite',
+    load: () => import('../pages/CombinTransite'),
+    meta: { title: 'Combin-Transite', description: 'Aktuelle Transite zum gemeinsamen Horoskop zweier Personen, für jeden Stichtag deiner Wahl.' },
+    access: 'profile',
+    shell: 'panel',
+  },
   transits: {
     path: '/transits',
     load: () => import('../pages/Transits'),

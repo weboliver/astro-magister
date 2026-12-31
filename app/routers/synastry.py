@@ -1,13 +1,12 @@
 """Router for synastry (Partnerhoroskop) two-person comparison chart interpretation."""
 from __future__ import annotations
-from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 import logging
 import asyncio
 
-from app.services.ephemeris import julday, calc_ut, houses
+from app.services.ephemeris import calc_ut
 from app.services import prompts
 from app.services.providers import get_chat_provider
 from app.services.perplexity import append_additional_question
@@ -18,7 +17,6 @@ from app.routers.auth import _get_user_from_request, require_authenticated_user
 from app.services.auth_security import build_ai_rate_limit_error_detail, check_ai_rate_limit, get_client_ip, log_auth_event
 from app.services import auth as auth_service
 from app import config as app_config
-from pytz import timezone as pytz_timezone
 from app.services.ephemeris import calc_ut as _calc_ut
 from app.services.planet_names import get_planet_name
 from app.static.zodiac_names import get_zodiac_name
@@ -26,9 +24,16 @@ from app.static.aspect_names import get_aspect_english_by_index
 from app.services.astro_env import Chart, ensure_orbs
 from app.services.horoscope_graphics import draw_chart_png
 
-from app.db.models.users import UserPerson
+from app.services.birth_data import _lookup_person_birth_data, _birth_time_utc, _julday_from_utc, _utc_julian_day, _build_chart_from_birth_data, _require_birth_date, _missing_birth_fields
 
-from app.routers._sse_utils import missing_chart_data_event, stream_error_event
+from app.routers._sse_utils import (
+    STREAM_ERROR_DETAIL,
+    _save_stream_result_sync,
+    iter_with_thinking_status,
+    missing_chart_data_event,
+    sse_event,
+    stream_error_event,
+)
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["synastry"], dependencies=[Depends(require_authenticated_user)])
@@ -36,200 +41,16 @@ router = APIRouter(tags=["synastry"], dependencies=[Depends(require_authenticate
 SYNASTRY_SYSTEM_PROMPT = "synastrie"
 
 
-_BIRTH_DATE_FIELDS = ('year', 'month', 'day', 'hour', 'minute', 'second')
-
-
-def _missing_birth_fields(birth_data: dict) -> list[str]:
-    """Return the birth-date fields that are missing or unset.
-
-    Args:
-        birth_data: Birth data dict as returned by ``_lookup_person_birth_data``.
-
-    Returns:
-        List of field names without a usable value.
-    """
-    return [field for field in _BIRTH_DATE_FIELDS if birth_data.get(field) is None]
-
-
-def _require_birth_date(birth_data: dict, label: str) -> dict:
-    """Validate that a birth data dict can be turned into a chart.
-
-    Args:
-        birth_data: Birth data dict.
-        label: Human readable source (e.g. "Person 3") for the error message.
-
-    Returns:
-        The unchanged birth data dict.
-
-    Raises:
-        HTTPException: If year, month or day are missing.
-    """
-    missing = [field for field in ('year', 'month', 'day') if birth_data.get(field) is None]
-    if missing:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unvollständige Geburtsdaten für {label}: {', '.join(missing)} fehlt",
+def _lookup_both_birth_data(person_a_id, person_b_id, user_id):
+    """Look up birth data for both synastry persons; the session lives in this thread."""
+    db = get_session()
+    try:
+        return (
+            _lookup_person_birth_data(db, person_a_id, user_id),
+            _lookup_person_birth_data(db, person_b_id, user_id),
         )
-    return birth_data
-
-
-def _lookup_person_birth_data(db, person_id: Optional[int], user_id: int) -> dict:
-    """Look up a person's birth data from user_persons table or own profile.
-
-    Die Suche nach ``person_id`` ist **eigentümergebunden**: der Filter enthält
-    ``UserPerson.user_id == user_id``. Ohne ihn wäre ``POST /synastry/stream`` ein
-    IDOR — jede angemeldete Person könnte über eine fremde ``person_a_id``/
-    ``person_b_id`` Geburtsdatum, -zeit, -ort und das komplette Chart einer anderen
-    Person abrufen (CR-01 aus `43-REVIEW.md`). „Existiert nicht" und „gehört dir
-    nicht" liefern bewusst dieselbe Meldung, damit die Antwort nicht verrät, ob die
-    ID vergeben ist.
-
-    Args:
-        db: SQLAlchemy session
-        person_id: user_persons.id, or None for logged-in user's own profile
-        user_id: The currently authenticated user's ID (own profile lookup AND
-            ownership filter on ``person_id``)
-
-    Returns:
-        Birth data dict with year, month, day, hour, minute, second, timezone, latitude, longitude
-
-    Raises:
-        HTTPException(400) if person or profile not found, or the person belongs to
-            another user
-    """
-    if person_id is None:
-        profile = auth_service.get_profile(user_id)
-        if not profile:
-            raise HTTPException(status_code=400, detail="Own profile not found")
-        return _require_birth_date({
-            'year': profile.get('birth_year', 0),
-            'month': profile.get('birth_month', 1),
-            'day': profile.get('birth_day', 1),
-            'hour': profile.get('birth_hour') or 12,
-            'minute': profile.get('birth_minute') or 0,
-            'second': profile.get('birth_second') or 0,
-            'timezone': profile.get('birth_timezone') or 'UTC',
-            'latitude': profile.get('birth_latitude') or 0.0,
-            'longitude': profile.get('birth_longitude') or 0.0,
-        }, 'das eigene Profil')
-    person = (
-        db.query(UserPerson)
-        .filter(UserPerson.id == person_id, UserPerson.user_id == user_id)
-        .first()
-    )
-    if not person:
-        raise HTTPException(status_code=400, detail=f"Person {person_id} not found")
-    return _require_birth_date({
-        'year': person.birth_year,
-        'month': person.birth_month,
-        'day': person.birth_day,
-        'hour': person.birth_hour or 12,
-        'minute': person.birth_minute or 0,
-        'second': person.birth_second or 0,
-        'timezone': person.birth_timezone or 'UTC',
-        'latitude': person.birth_latitude or 0.0,
-        'longitude': person.birth_longitude or 0.0,
-    }, f"Person {person_id}")
-
-
-def _birth_time_utc(birth_data: dict):
-    """Return the UTC time base of a birth data dict as ``(decimal_hour, utc_dt)``.
-
-    Same shape as ``_decimal_hour`` in ``app/services/horoscope_graphics.py``: the local
-    wall clock time is localized through the IANA timezone and rotated to UTC. Chart
-    graphic and interpretive calculation therefore share one time base (D-21).
-
-    Args:
-        birth_data: dict with year, month, day, hour, minute, second, timezone
-
-    Returns:
-        Tuple of the UTC decimal hour and the UTC datetime.
-    """
-    from datetime import datetime
-
-    naive_dt = datetime(
-        birth_data['year'],
-        birth_data['month'],
-        birth_data['day'],
-        birth_data['hour'],
-        birth_data['minute'],
-        birth_data['second'],
-    )
-    tz_name = birth_data.get('timezone') or 'UTC'
-    try:
-        local_tz = pytz_timezone(tz_name)
-    except Exception:
-        local_tz = pytz_timezone('UTC')
-    try:
-        local_dt = local_tz.localize(naive_dt, is_dst=True)
-    except Exception:
-        local_dt = pytz_timezone('UTC').localize(naive_dt)
-    utc_dt = local_dt.astimezone(pytz_timezone('UTC'))
-    decimal_hour = utc_dt.hour + utc_dt.minute / 60.0 + utc_dt.second / 3600.0
-    return decimal_hour, utc_dt
-
-
-def _julday_from_utc(utc_dt) -> float:
-    """Julian Day from a UTC datetime — date and time both come from the UTC instant.
-
-    Using the local calendar date with the UTC decimal hour is off by exactly 24 h
-    whenever the rotation crosses midnight (e.g. 00:30 Europe/Berlin → 22:30 UTC on
-    the previous day), which moves the Moon by roughly 13° (CR-01).
-    """
-    decimal_hour = utc_dt.hour + utc_dt.minute / 60.0 + utc_dt.second / 3600.0
-    return julday(utc_dt.year, utc_dt.month, utc_dt.day, decimal_hour)
-
-
-def _utc_julian_day(birth_data: dict) -> float:
-    """Julian Day on the UTC time base — the single time reference for positions (D-21)."""
-    _decimal_hour, utc_dt = _birth_time_utc(birth_data)
-    return _julday_from_utc(utc_dt)
-
-
-def _build_chart_from_birth_data(birth_data: dict) -> Chart:
-    """Build a Chart instance from a birth data dict.
-
-    Args:
-        birth_data: dict with year, month, day, hour, minute, second, timezone, latitude, longitude
-
-    Returns:
-        Chart instance with populated planets, houses, and metadata.
-
-    Raises:
-        ValueError: If the birth date fields are incomplete.
-    """
-    missing = _missing_birth_fields(birth_data)
-    if missing:
-        raise ValueError(f"Unvollständige Geburtsdaten: {', '.join(missing)} fehlt")
-    timezone = birth_data['timezone']
-    latitude = birth_data['latitude']
-    longitude = birth_data['longitude']
-
-    app_config.init_swisseph_path()
-
-    decimal_hour, utc_dt = _birth_time_utc(birth_data)
-
-    jd = _julday_from_utc(utc_dt)
-
-    chart = Chart()
-    chart.first = ''
-    chart.last = ''
-    chart.city = ''
-    chart.country = ''
-    chart.region = ''
-    chart.latitud = latitude
-    chart.longitud = longitude
-    chart.zone = timezone or 'UTC'
-    chart.date = utc_dt.strftime('%Y-%m-%dT%H:%M:%S%zUTC')
-
-    from app.services.planet_positions import calculate_api_planet_longitudes
-    chart.planets = calculate_api_planet_longitudes(jd, _calc_ut, epheflag=4)
-    chart.houses = houses(jd, latitude, longitude) or chart.calc(
-        (utc_dt.year, utc_dt.month, utc_dt.day, decimal_hour),
-        type('loc', (), {'latdec': latitude, 'longdec': longitude, 'zone': timezone or 'UTC'})(),
-        4
-    )[1]
-    return chart
+    finally:
+        db.close()
 
 
 def _calculate_synastry_response(
@@ -461,30 +282,18 @@ async def get_synastry_stream(payload: SynastryRequest, request: Request):
     user = _get_user_from_request(request)
     user_id = user['id'] if user else None
     try:
-        db = get_session()
-        try:
-            birth_data_a = _lookup_person_birth_data(db, payload.person_a_id, user_id)
-            birth_data_b = _lookup_person_birth_data(db, payload.person_b_id, user_id)
-        finally:
-            db.close()
+        birth_data_a, birth_data_b = await asyncio.to_thread(_lookup_both_birth_data, payload.person_a_id, payload.person_b_id, user_id)
     except HTTPException:
         raise
     except Exception as e:
         logger.exception("Error looking up person birth data")
-        raise HTTPException(status_code=400, detail=f"Error looking up person data: {str(e)}")
+        raise HTTPException(status_code=400, detail="Die Personendaten konnten nicht geladen werden.")
 
     try:
-        response_data = _calculate_synastry_response(
-            birth_data_a,
-            birth_data_b,
-            payload.comparison_mode,
-            getattr(payload, 'additional_question', None),
-            getattr(payload, 'person_a_name', None),
-            getattr(payload, 'person_b_name', None),
-        )
+        response_data = await asyncio.to_thread(_calculate_synastry_response, birth_data_a, birth_data_b, payload.comparison_mode, getattr(payload, 'additional_question', None), getattr(payload, 'person_a_name', None), getattr(payload, 'person_b_name', None))
     except Exception as e:
         logger.exception("Error calculating synastry")
-        raise HTTPException(status_code=400, detail=f"Error calculating synastry: {str(e)}")
+        raise HTTPException(status_code=400, detail="Die Synastrie konnte nicht berechnet werden.")
 
     role_name = "Laie"
     if user_id:
@@ -507,7 +316,7 @@ async def get_synastry_stream(payload: SynastryRequest, request: Request):
                 SYNASTRY_SYSTEM_PROMPT,
             )
             if cached_summary is None:
-                rate_limit = check_ai_rate_limit(request, user_id=user_id, feature='synastry')
+                rate_limit = await asyncio.to_thread(check_ai_rate_limit, request, user_id=user_id, feature='synastry')
                 if not rate_limit.allowed:
                     log_auth_event(
                         event_type='ai_rate_limited',
@@ -527,7 +336,7 @@ async def get_synastry_stream(payload: SynastryRequest, request: Request):
         raise
     except Exception as e:
         logger.exception("Error preparing /synastry/stream")
-        raise HTTPException(status_code=400, detail=f"Error calculating synastry: {str(e)}")
+        raise HTTPException(status_code=400, detail="Die Synastrie konnte nicht berechnet werden.")
 
     async def event_stream():
         if not summary_prompt:
@@ -550,62 +359,69 @@ async def get_synastry_stream(payload: SynastryRequest, request: Request):
 
         yield f"event: meta\ndata: {__import__('json').dumps(meta_payload, ensure_ascii=False)}\n\n"
 
-        if cached_summary is not None:
+        if cached_summary is not None and cached_summary.strip():
             yield f"event: done\ndata: {__import__('json').dumps({'summary': cached_summary}, ensure_ascii=False)}\n\n"
             if user:
                 try:
-                    db = get_session()
-                    try:
-                        _interp_id = _istore.save_or_append_stream_result(
-                            db,
-                            user_id=user_id,
-                            interpretation_id=getattr(payload, 'interpretation_id', None),
-                            user_question=getattr(payload, 'additional_question', None) or "",
-                            query_content=summary_prompt or "",
-                            assistant_content=cached_summary,
-                            user_persons_id=payload.person_a_id,
-                            user_person_id_2=payload.person_b_id,
-                            context_type="synastry",
-                            comparison_mode=payload.comparison_mode,
-                            model=provider.model_name,
-                            interp_year=birth_data_a['year'],
-                            interp_month=birth_data_a['month'],
-                            interp_day=birth_data_a['day'],
-                            interp_hour=birth_data_a['hour'],
-                            interp_minute=birth_data_a['minute'],
-                            location_latitude=birth_data_a['latitude'],
-                            location_longitude=birth_data_a['longitude'],
-                        )
-                        yield f"event: saved\ndata: {__import__('json').dumps({'interpretation_id': _interp_id}, ensure_ascii=False)}\n\n"
-                    finally:
-                        db.close()
+                    _interp_id = await asyncio.to_thread(
+                        _save_stream_result_sync,
+                        _istore,
+                        get_session,
+                        user_id=user_id,
+                        interpretation_id=getattr(payload, 'interpretation_id', None),
+                        user_question=getattr(payload, 'additional_question', None) or "",
+                        query_content=summary_prompt or "",
+                        assistant_content=cached_summary,
+                        user_persons_id=payload.person_a_id,
+                        user_person_id_2=payload.person_b_id,
+                        context_type="synastry",
+                        comparison_mode=payload.comparison_mode,
+                        model=provider.model_name,
+                        interp_year=birth_data_a['year'],
+                        interp_month=birth_data_a['month'],
+                        interp_day=birth_data_a['day'],
+                        interp_hour=birth_data_a['hour'],
+                        interp_minute=birth_data_a['minute'],
+                        location_latitude=birth_data_a['latitude'],
+                        location_longitude=birth_data_a['longitude'],
+                    )
+                    yield f"event: saved\ndata: {__import__('json').dumps({'interpretation_id': _interp_id}, ensure_ascii=False)}\n\n"
                 except Exception:
                     logger.exception("Failed to save cached interpretation for synastry")
             return
 
         summary_parts = []
         try:
-            async for chunk in provider.stream_completion(
-                summary=summary_prompt,
-                system_prompt=SYNASTRY_SYSTEM_PROMPT,
+            async for kind, chunk in iter_with_thinking_status(
+                provider,
+                provider.stream_completion(
+                    summary=summary_prompt,
+                    system_prompt=SYNASTRY_SYSTEM_PROMPT,
+                ),
             ):
+                if kind == "status":
+                    yield sse_event("status", {"phase": "thinking"})
+                    continue
                 summary_parts.append(chunk)
                 yield f"event: summary_delta\ndata: {__import__('json').dumps({'content': chunk}, ensure_ascii=False)}\n\n"
 
             if not summary_parts:
-                try:
-                    logger.debug("No streamed chunks received, invoking synchronous fallback for synastry")
-                    text = await asyncio.to_thread(
-                        provider.chat_completion,
-                        summary_prompt,
-                        SYNASTRY_SYSTEM_PROMPT,
-                    )
-                    summary_parts = [text]
-                    logger.debug("Fallback returned length=%d", len(text))
-                except Exception:
-                    logger.exception("Synchronous fallback to chat_completion failed for synastry")
+                logger.debug("No streamed chunks received, invoking synchronous fallback for synastry")
+                # Fehler des einmaligen Fallbacks laufen in den äußeren `except` und
+                # erreichen den Browser als bewusst formulierter Provider-Text bzw.
+                # STREAM_ERROR_DETAIL — nicht als stiller leerer Stream.
+                text = await asyncio.to_thread(
+                    provider.chat_completion,
+                    summary_prompt,
+                    SYNASTRY_SYSTEM_PROMPT,
+                )
+                summary_parts = [text]
+                logger.debug("Fallback returned length=%d", len(text))
 
             full_summary = "".join(summary_parts)
+            if not full_summary.strip():
+                yield sse_event("error", {"detail": STREAM_ERROR_DETAIL})
+                return
             logger.debug("Assembled full synastry summary, length=%d", len(full_summary))
             try:
                 provider.cache_result(summary_prompt, SYNASTRY_SYSTEM_PROMPT, full_summary)
@@ -617,31 +433,31 @@ async def get_synastry_stream(payload: SynastryRequest, request: Request):
 
             if user:
                 try:
-                    db = get_session()
-                    try:
-                        _interp_id = _istore.save_or_append_stream_result(
-                            db,
-                            user_id=user_id,
-                            interpretation_id=getattr(payload, 'interpretation_id', None),
-                            user_question=getattr(payload, 'additional_question', None) or "",
-                            query_content=summary_prompt or "",
-                            assistant_content=full_summary,
-                            user_persons_id=payload.person_a_id,
-                            user_person_id_2=payload.person_b_id,
-                            context_type="synastry",
-                            comparison_mode=payload.comparison_mode,
-                            model=provider.model_name,
-                            interp_year=birth_data_a['year'],
-                            interp_month=birth_data_a['month'],
-                            interp_day=birth_data_a['day'],
-                            interp_hour=birth_data_a['hour'],
-                            interp_minute=birth_data_a['minute'],
-                            location_latitude=birth_data_a['latitude'],
-                            location_longitude=birth_data_a['longitude'],
-                        )
-                        yield f"event: saved\ndata: {__import__('json').dumps({'interpretation_id': _interp_id}, ensure_ascii=False)}\n\n"
-                    finally:
-                        db.close()
+                    _interp_id = await asyncio.to_thread(
+                        _save_stream_result_sync,
+                        _istore,
+                        get_session,
+                        user_id=user_id,
+                        interpretation_id=getattr(payload, 'interpretation_id', None),
+                        user_question=getattr(payload, 'additional_question', None) or "",
+                        query_content=summary_prompt or "",
+                        assistant_content=full_summary,
+                        user_persons_id=payload.person_a_id,
+                        user_person_id_2=payload.person_b_id,
+                        context_type="synastry",
+                        comparison_mode=payload.comparison_mode,
+                        model=provider.model_name,
+                        thinking_blocks=getattr(provider, "collected_thinking_blocks", []),
+                        thinking_reasoning_effort=getattr(provider, "reasoning_effort", None),
+                        interp_year=birth_data_a['year'],
+                        interp_month=birth_data_a['month'],
+                        interp_day=birth_data_a['day'],
+                        interp_hour=birth_data_a['hour'],
+                        interp_minute=birth_data_a['minute'],
+                        location_latitude=birth_data_a['latitude'],
+                        location_longitude=birth_data_a['longitude'],
+                    )
+                    yield f"event: saved\ndata: {__import__('json').dumps({'interpretation_id': _interp_id}, ensure_ascii=False)}\n\n"
                 except Exception:
                     logger.exception("Failed to save interpretation after synastry stream")
 
@@ -687,7 +503,8 @@ def get_synastry_graphic(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Error looking up person data: {exc}")
+        logger.exception("Personendaten konnten nicht geladen werden")
+        raise HTTPException(status_code=400, detail="Die Personendaten konnten nicht geladen werden.")
 
     try:
         chart_a = _build_chart_from_birth_data(birth_data_a)
@@ -698,7 +515,8 @@ def get_synastry_graphic(
     except HTTPException:
         raise
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"Ungültige Zeitzone oder Datum: {exc}")
+        logger.exception("Ungültige Zeitzone oder Datum bei der Synastrie-Grafik")
+        raise HTTPException(status_code=400, detail="Ungültige Zeitzone oder Datum")
     except Exception as exc:
         logger.exception("Error rendering synastry graphic")
-        raise HTTPException(status_code=500, detail=f"Error rendering synastry graphic: {exc}")
+        raise HTTPException(status_code=500, detail="Die Synastrie-Grafik konnte nicht erstellt werden.")

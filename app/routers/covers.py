@@ -5,9 +5,12 @@ nginx serves ``/static/wiki-covers/<hash>.webp`` straight from the shared /works
 mount and falls back to this router only when the file is missing (D-05). An unknown
 hash answers 404 without rendering and without touching the database: the file name is
 a hash over the inputs, so the only way to know which glyph and presets it stands for
-is the in-memory index over the whitelist (35 glyphs x 50 allowed colour pairs = 1 750
-entries). That is also what bounds what can ever be rendered — at most those 1 750
-files, roughly 14 MB — so a guessed URL costs one lookup instead of CPU time and disk.
+is the in-memory index over the whitelist (35 GLYPHS keys + 700 aspect keys, each x 50
+allowed colour pairs = 36 750 entries). That is also what bounds what can ever be
+rendered — at most those 36 750 files (the 35 000 aspect files are larger, ~6-8 KB, so
+the theoretical ceiling is roughly 250 MB) — so a guessed URL costs one lookup instead
+of CPU time and disk. In practice files are rendered on miss per selected entry only;
+there is no bulk pre-rendering.
 
 No ``Cache-Control`` header is set here on purpose: nginx adds exactly one, and a
 second header on the same response is the defect the ``/_astro`` location already

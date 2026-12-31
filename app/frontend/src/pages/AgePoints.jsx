@@ -8,6 +8,7 @@ import {
   ERROR_KIND, STREAM_TEXT, formatStreamErrorMessage, isUsableDetail, readRetryAfterSeconds, standardDetail,
 } from '../utils/streamErrors'
 import { normalizeAdditionalQuestion } from '../utils/aiPrompt'
+import { titleSourceFromInterpretation } from '../utils/interpretationTitle'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { ErrorMessage } from '../components/ErrorMessage'
 
@@ -109,6 +110,15 @@ export default function AgePoints() {
   }), [selectedPerson?.id, year, month, day, hour, minute, second, timezone, latitude, longitude])
 
   const selectedAgePoint = agePointOptions[selectedAgePointIndex] || null
+
+  // WR-02: Nur drucken, wenn der gewählte Punkt noch dem Datum der Antwort entspricht.
+  const titleSource = thread.titleSource
+  const chartMatchesAnswer = !titleSource || Boolean(
+    selectedAgePoint
+    && Number(selectedAgePoint.year) === Number(titleSource.year)
+    && Number(selectedAgePoint.mon) === Number(titleSource.month)
+    && Number(selectedAgePoint.day) === Number(titleSource.day)
+  )
 
   const buildTransitPayloadForAgePoint = useCallback(() => {
     if (!selectedAgePoint) return null
@@ -345,6 +355,15 @@ export default function AgePoints() {
       target_day: toNumber(sel.day),
       ...(normalizedAdditionalQuestion ? { additional_question: normalizedAdditionalQuestion } : {}),
     }
+    // 68.1 D-04: Titel aus der Payload-Momentaufnahme — nach der sel-Prüfung, vor dem Stream.
+    // Ein späterer Wechsel des Alterspunkt-Dropdowns setzt den Thread nicht zurück.
+    thread.setTitleSource({
+      contextType: 'age_points',
+      personAId: agePointsRequestPayload.person_id,
+      year: payload.target_year,
+      month: payload.target_month,
+      day: payload.target_day,
+    })
 
     try {
       try {
@@ -364,6 +383,7 @@ export default function AgePoints() {
             metaData = data
             if (session.isLive()) setResp({ ok: true, data: { ...data, summary: streamedSummary } })
           },
+          onStatus: () => session.markThinking(),
           onSummaryDelta: (content) => {
             streamedSummary += content
             session.appendDelta(content)
@@ -434,14 +454,14 @@ export default function AgePoints() {
   }, [
     additionalQuestion, currentFollowup, maxFollowupsReached,
     agePointOptions, selectedAgePointIndex, agePointsRequestPayload, activeInterpretationId, submitFollowup,
-    thread.reset, thread.bind,
+    thread.reset, thread.setTitleSource, thread.bind,
   ])
 
   const handleHistoryLoad = (interp) => {
     setActiveInterpretationId(interp.id)
     // Thread-Pfad: die Runden entstehen aus `role` + `position`; kein String-Aufbau und keine
     // Vorbefüllung des optionalen Feldes (D-01/D-02).
-    thread.initFromHistory(interp.messages)
+    thread.initFromHistory(interp.messages, titleSourceFromInterpretation(interp))
     // Veralteten Erstantwort-Fehler verwerfen (sonst alter Fehlerkasten + zweiter Upsell-Link, D-15).
     setResp((prev) => (prev && prev.ok === false ? null : prev))
     setShowComputeSummary(true)
@@ -509,6 +529,7 @@ export default function AgePoints() {
       chartChildren={chartChildren}
       chartType="age_points"
       chartDataPayload={agePointsChartDataPayload}
+      chartMatchesAnswer={chartMatchesAnswer}
       questionPlaceholder="Optional: Welche zusätzliche Frage soll die KI zu diesem Alterspunkt beantworten?"
       state={pageState}
     >

@@ -93,6 +93,8 @@ class InterpretationListItem(BaseModel):
     interp_year: Optional[int] = None
     interp_month: Optional[int] = None
     interp_day: Optional[int] = None
+    interp_hour: Optional[int] = None
+    interp_minute: Optional[int] = None
     location_city: Optional[str] = None
     user_persons_id: Optional[int] = None
     user_person_id_2: Optional[int] = None

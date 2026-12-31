@@ -1,9 +1,20 @@
 name: ${ASTRONEX_PROJECT_NAME:-astronex}
 
+# D-01/D-02/D-03 (Phase 65): eine Rotation für alle sechs Container — json-file,
+# 10 MB × 5 Dateien = 50 MB je Service (ca. 300 MB gesamt), ohne Kompression.
+# Größenbasiert, keine Altersgrenze; die 90-Tage-Frist der nginx-Logdateien regelt
+# logrotate im nginx-Container (D-21). Wirksam erst nach docker/build.sh --force-recreate.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   db:
     image: postgres:18.7-alpine
     container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-db
+    logging: *default-logging
     security_opt:
       - no-new-privileges:true
     # Kein `env_file: ../.env` (WR-10): PostgreSQL liest ausschließlich POSTGRES_*; die
@@ -33,6 +44,7 @@ services:
   valkey:
     image: valkey/valkey:9.2.1-alpine
     container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-valkey
+    logging: *default-logging
     # D-07/D-14: no-new-privileges für alle sechs Services. Gemessen 2026-12-02 läuft
     # `valkey` als uid 999 (der Image-Entrypoint chown't /data und droppt via `setpriv`),
     # `db` als uid 70 (postgres-alpine); als Root laufen nur `frontend` und `wiki-builder`.
@@ -59,6 +71,7 @@ services:
       provenance: false
     image: astronex-api:dev
     container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-api
+    logging: *default-logging
     # Härtung (Phase 45, CONT-02/D-01/D-07):
     # `cap_drop: ALL` nimmt dem Prozess das komplette Docker-Default-Capability-Set —
     # die API braucht keine davon. Ein `cap_add` gibt es hier bewusst nicht.
@@ -132,15 +145,16 @@ services:
       bash ./scripts/docker_init_postgres.sh &&
       DEBUG_NORMALIZED=$$(printf '%s' "$${DEBUG:-false}" | tr '[:upper:]' '[:lower:]') &&
       if [ "$$DEBUG_NORMALIZED" = "true" ] || [ "$$DEBUG_NORMALIZED" = "1" ] || [ "$$DEBUG_NORMALIZED" = "yes" ] || [ "$$DEBUG_NORMALIZED" = "on" ]; then
-        uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /workspace/app;
+        uvicorn app.main:app --host 0.0.0.0 --port 8000 --log-config /workspace/docker/uvicorn-log-config.json --reload --reload-dir /workspace/app;
       else
-        uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4;
+        uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4 --log-config /workspace/docker/uvicorn-log-config.json;
       fi
       "
 
   frontend:
     image: node:24-alpine
     container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-frontend
+    logging: *default-logging
     # D-07: no-new-privileges für alle sechs Services; frontend bleibt Root (D-06).
     security_opt:
       - no-new-privileges:true
@@ -179,6 +193,7 @@ services:
   wiki-builder:
     image: node:24-alpine
     container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-wiki-builder
+    logging: *default-logging
     # D-07: no-new-privileges für alle sechs Services; wiki-builder bleibt Root (D-06).
     security_opt:
       - no-new-privileges:true
@@ -202,6 +217,7 @@ services:
       provenance: false
     image: astronex-nginx:letsencrypt
     container_name: ${ASTRONEX_PROJECT_NAME:-astronex}-nginx
+    logging: *default-logging
     # D-07: no-new-privileges für alle sechs Services.
     # Härtung (Phase 45, CONT-01/CONT-02/D-09): nginx läuft als UID 1000
     # (`USER 1000:1000` im Dockerfile — eine Wahrheit, kein `user:` hier) und bindet
@@ -245,6 +261,10 @@ services:
     volumes:
       - letsencrypt_data:/etc/letsencrypt
       - certbot_webroot:/var/www/certbot
+      # D-20 (Phase 65): eigenes Named Volume für /var/log/nginx, damit die Logs ein
+      # `--force-recreate` überstehen und die 90-Tage-Frist nicht durch Neuerstellen
+      # umgangen wird. Dieses Volume gehört NICHT in Langzeit-Backups (D-20).
+      - nginx_logs:/var/log/nginx
       - ./certs:/etc/nginx/dev-certs:ro
       - ../:/workspace:ro
     networks:
@@ -271,3 +291,5 @@ volumes:
     name: ${ASTRONEX_VOLUME_PREFIX:-docker}_letsencrypt_data
   certbot_webroot:
     name: ${ASTRONEX_VOLUME_PREFIX:-docker}_certbot_webroot
+  nginx_logs:
+    name: ${ASTRONEX_VOLUME_PREFIX:-docker}_nginx_logs

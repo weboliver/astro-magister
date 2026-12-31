@@ -7,6 +7,81 @@ Format: [Keep a Changelog](https://keepachangelog.com/de/1.0.0/); die interne Me
 dokumentiert ältere Versionen. Ab `1.1` folgt die Nummerierung den öffentlichen Releases; `v3.1`
 und `v3.2` darunter tragen noch die interne Meilenstein-Nummer.
 
+## [1.4] — unveröffentlicht
+
+### Neu
+
+- **Combin-Transite-Seite:** Für Combin-Auswertungen gibt es eine eigene Seite. Man wählt zwei
+  Personen (das eigene Profil und eine gespeicherte Person oder ein zweites Profil); die
+  Combin-Zeit und der Combin-Ort werden daraus berechnet — als Mittel aus beiden Geburtsdaten
+  mit einer kleinen Korrektur über den mittleren MC — und lassen sich nicht frei einstellen.
+  Einstellbar ist der Stichtag der Transite: Er kann in der Zeit verschoben werden, um zu
+  sehen, wie sich die Transite am selben Combin entwickeln. Fehlt bei einer Person die
+  Geburtszeit, wird mit 12:00 Uhr gerechnet und dies auf der Seite angezeigt.
+- **Aspekt-Cover im Wiki-CMS:** Zu Wiki-Beiträgen lassen sich jetzt auch Cover mit
+  Aspekt-Zeichen (Verbindungen zwischen Planeten) anlegen — mit Live-Vorschau direkt im CMS.
+- **Startseite mit Tabs:** Die Startseite ist in Tabs gegliedert; Auswertungen und Beiträge
+  sind darüber getrennt erreichbar.
+- **KI-Denkblöcke sichtbar:** Die Denkphasen der KI werden jetzt angezeigt. Man sieht, dass
+  die Auswertung nachdenkt, statt nur auf den fertigen Text zu warten.
+
+### Geändert
+
+- **Neue Passwörter mit Argon2id:** Neue Passwörter werden im Argon2id-Format gespeichert.
+  Auch ein bestehendes Passwort wird beim nächsten erfolgreichen Login automatisch in dieses
+  Format umgestellt — man muss dafür nichts tun. Wer danach auf eine ältere Version
+  zurückwechselt (Downgrade), kann diese Konten nicht mehr mit dem alten Passwort anmelden:
+  Für sie ist dann ein Passwort-Reset nötig. Einen Rückweg für umgestellte Hashes gibt es nicht.
+- **Protokolle mit vollständiger IP, Löschung nach spätestens 90 Tagen:** Die
+  nginx-Protokolle (Zugriffs- und Fehlerprotokoll) zeichnen jetzt die vollständige
+  Client-IP-Adresse auf. Die Protokolldateien werden täglich rotiert und nach spätestens
+  90 Tagen gelöscht.
+
+### Behoben
+
+- **Absturz bei der Sternsuche behoben:** Die `/fixstar`-Suche stürzte bei kurzen Sternnamen
+  ab. Sie liefert jetzt wieder Ergebnisse.
+- **Zeitumrechnung ab 2038 korrigiert:** Zeiten ab 2038 wurden falsch umgerechnet (die alte
+  Bibliothek war auf Daten vor 2038 beschränkt); Sommer- und Winterzeit stimmen jetzt auch
+  für spätere Jahre. Auch Zeiten vor Dezember 1901 werden jetzt genauer umgerechnet:
+  Gemessen am 15.06.1901 unterscheidet sich das Ergebnis von 1.3 um 7 Minuten (Berlin)
+  beziehungsweise 26 Minuten (Zürich), weil die alte Bibliothek dort noch die lokale
+  mittlere Zeit verwendet hat.
+- **Um einen Tag verschobene Horoskope korrigiert:** Betroffen sind Geburten, deren Datum in
+  Weltzeit (UTC) ein anderes ist als am Geburtsort: in Deutschland die ersten ein bis zwei
+  Stunden nach Mitternacht, in Japan alle Geburten vor 9 Uhr, an der US-Ostküste der Abend,
+  an der US-Westküste schon der späte Nachmittag. Horoskop, Häuser, Mondknoten,
+  Planetenpositionen, Aszendent, Alterspunkte, Solar-Return und Grafiken wurden dafür um
+  einen Tag verschoben berechnet und zeigen nach dem Update die richtigen Positionen. Alle
+  übrigen Geburten bleiben unverändert. Bereits gespeicherte KI-Texte behalten ihren
+  bisherigen Stand, bis sie neu erzeugt werden.
+- **Gespeicherte Synastrie bleibt sichtbar:** Eine Auswertung mit dem eigenen Profil als zweiter
+  Seite verschwindet nach dem Laden aus der Historie nicht mehr sofort wieder.
+- **Person B in der Synastrie richtig angezeigt:** Ist nur eine Person gespeichert und als
+  Person A gewählt, zeigt Person B jetzt „Eigenes Profil verwenden“ statt dieser Person.
+- **Verständliche Fehlermeldungen:** Statt roher technischer Fehlermeldungen (Exception-Texte)
+  erscheinen jetzt feste, verständliche deutsche Texte. Die genauen Einzelheiten stehen nur
+  noch im Server-Protokoll.
+
+### Beim Upgrade beachten
+
+- **Backup anlegen:** Vor dem Update ein eigenes Backup erstellen.
+- **Stack über `docker/build.sh` neu erstellen:** Erst die Neuerstellung über `docker/build.sh`
+  aktiviert die Rotation der nginx-Protokolle mit der Löschung nach spätestens 90 Tagen.
+- **Automatische Datenbank-Migrationen:** Beim Start der API laufen zwei Migrationen zu den
+  Denk-Blöcken automatisch — auch auf bestehenden Datenbanken:
+  `20261228_thinking_blocks` und `20261228_thinking_blocks_unique`. Nichts ist manuell zu tun.
+- **Wiki neu bauen:** Wegen der neuen Cover-URLs (Render-Stand 4) das Wiki neu bauen, damit
+  alle Cover-Bilder wieder erreichbar sind.
+- **Datenschutztexte im CMS übernehmen:** Beide Datenschutztexte für das CMS übernehmen —
+  den Text zu den Protokollen (volle IP, Löschung nach spätestens 90 Tagen) und den Zusatz
+  zu den KI-Denkblöcken. Das sind Schritte für den Betreiber im CMS.
+- **Argon2id-Hinweis zum Downgrade:** Wer nach dem Update auf eine ältere Version
+  zurückwechselt, kann Konten mit umgestellten Passwörtern nicht mehr anmelden; für sie ist
+  ein Passwort-Reset nötig.
+- **Laufende Version prüfen:** Nach dem Update über `/health` prüfen, dass `"version":"1.4"`
+  antwortet.
+
 ## [1.3.1] — 2026-12-23
 
 Reines Sicherheitsupdate. An Bedienung, Daten und Konfiguration ändert sich nichts.

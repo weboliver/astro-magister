@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useCallback, useState, useMemo } from 'react'
 import { useInterpretationPage } from '../hooks/useInterpretationPage'
 import { useSynastrySelection } from '../contexts/SynastrySelectionContext'
 import { normalizeAdditionalQuestion } from '../utils/aiPrompt'
+import { titleSourceFromInterpretation } from '../utils/interpretationTitle'
 import InterpretationPage from '../components/InterpretationPage'
 import PersonSelector from '../components/PersonSelector'
 import SynastrieControls from '../components/SynastrieControls'
@@ -188,6 +189,13 @@ export default function Synastrie() {
     }
   }, [historyLoadingClearToken])
 
+  // Ohne geladene Auswertung (Personen- oder Moduswechsel, Leeren, Löschen) gilt für Person B
+  // wieder die normale Vorauswahl.
+  const setOwnProfileAsB = selectionB.setOwnProfileAsB
+  useEffect(() => {
+    if (activeInterpretationId === null) setOwnProfileAsB(false)
+  }, [activeInterpretationId, setOwnProfileAsB])
+
   const handleInterpret = useCallback(async () => {
     const idsPayload = {
       person_a_id: selectedPersonA?.id ?? null,
@@ -221,6 +229,13 @@ export default function Synastrie() {
     setResp(null)
     setImageError('')
     thread.reset()
+    // 68.1 D-04: Titel aus derselben Payload-Momentaufnahme wie der Stream-Request.
+    thread.setTitleSource({
+      contextType: 'synastry',
+      personAId: idsPayload.person_a_id,
+      personBId: idsPayload.person_b_id,
+      comparisonMode: idsPayload.comparison_mode,
+    })
     // Der Stream gehört zum Kontext dieses Klicks: nach einem Personenwechsel, Logout oder
     // dem Laden einer anderen Auswertung sind seine Rückrufe wirkungslos.
     const session = thread.bind()
@@ -249,6 +264,7 @@ export default function Synastrie() {
       onMeta: (metaData) => {
         if (session.isLive()) setResp({ ok: true, status: 200, data: metaData })
       },
+      onStatus: () => session.markThinking(),
       onSummaryDelta: (content) => {
         session.appendDelta(content)
       },
@@ -292,7 +308,7 @@ export default function Synastrie() {
     currentFollowup, maxFollowupsReached, samePersonWarning,
     submitFollowup, startStream, chartCacheRef, imageUrlRef,
     displayChartBlob, fetchGraphic, setChartImage, setImageError,
-    thread.reset, thread.bind,
+    thread.reset, thread.setTitleSource, thread.bind,
   ])
 
   const handleHistoryLoad = async (interp) => {
@@ -311,6 +327,9 @@ export default function Synastrie() {
     if (interp.location_latitude != null) state.setLatitude(interp.location_latitude)
     if (interp.location_longitude != null) state.setLongitude(interp.location_longitude)
     setComparisonMode(interp.comparison_mode || 'hh')
+    // Ohne zweite Person wurde gegen das eigene Profil gerechnet: Die leere Wahl bleibt stehen,
+    // sonst leert die Vorauswahl einer Person die gerade geladenen Runden wieder.
+    selectionB.setOwnProfileAsB(!interp.user_person_id_2)
     if (interp.user_person_id_2) {
       selectionB.selectPersonId(interp.user_person_id_2)
     } else {
@@ -318,7 +337,7 @@ export default function Synastrie() {
     }
     // Thread-Pfad: die Runden entstehen direkt aus `role` + `position`; kein String-Aufbau,
     // keine 100-ms-Verzögerung und keine Vorbefüllung des optionalen Feldes (D-01/D-02).
-    thread.initFromHistory(interp.messages)
+    thread.initFromHistory(interp.messages, titleSourceFromInterpretation(interp))
     // Veralteten Erstantwort-Fehler verwerfen (sonst alter Fehlerkasten + zweiter Upsell-Link, D-15).
     setResp((prev) => (prev && prev.ok === false ? null : prev))
     setShowSummary(true)
@@ -347,7 +366,7 @@ export default function Synastrie() {
       state={state}
     >
       <PersonSelector label="Person A" helperText="Erste Person für den Vergleich wählen" index="A" labelColor="#1a56db" />
-      <PersonSelector label="Person B" helperText="Zweite Person für den Vergleich wählen" index="B" labelColor="#9b1b30" hideOwnProfile />
+      <PersonSelector label="Person B" helperText="Zweite Person für den Vergleich wählen" index="B" labelColor="#9b1b30" hideOwnProfile showOwnProfileWhenNoFallback />
       <SynastrieControls
         comparisonMode={comparisonMode}
         onComparisonModeChange={setComparisonMode}

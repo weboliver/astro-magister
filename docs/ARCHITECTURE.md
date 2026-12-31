@@ -37,20 +37,20 @@ and streamed interpretation text.
 graph TD
     U[Browser] --> N[nginx :80/:443<br/>docker/nginx.*.conf]
     N -->|"/api/*"| API[FastAPI API :8000<br/>app/main.py]
-    N -->|"/" SPA| FE[Vite frontend :5173<br/>app/frontend]
+    N -->|"/ (SPA)"| FE[Vite frontend :5173<br/>app/frontend]
     N -->|"/astro-wiki/*"| WIKIDIST[Astro wiki dist<br/>app/wiki/dist]
 
     API --> DB[(PostgreSQL 18.7<br/>port 5433:5432 host)]
     API --> RD[(Valkey 9.2.1<br/>jwt blacklist, AI cache)]
     API --> SWISS[Swiss Ephemeris<br/>pysw.py + _pysw.so<br/>ext/ext64 sources]
-    API --> NEXCORE[Shared desktop core<br/>astronex/ (chart, drawing)]
+    API --> NEXCORE["Shared desktop core<br/>astronex/ (chart, drawing)"]
     API --> AI[AI providers<br/>Perplexity / Mistral]
 
     NEXCORE --> SWISS
     NEXCORE --> DESKDB[(SQLite<br/>astronex/db/local.db)]
 
     WIKIBUILDER[wiki-builder :9000<br/>docker/wiki-build-server.js] --> WIKIDIST
-    NEXAPP[GTK3 desktop app<br/>astronex/ (Astro-Nex)] --> SWISS
+    NEXAPP["GTK3 desktop app<br/>astronex/ (Astro-Nex)"] --> SWISS
     NEXAPP --> DESKDB
 ```
 
@@ -161,6 +161,47 @@ ordinary whitelisted selection (glyph "Sonne" on the "Schiefer" background with 
 symbol colour), not a file in the repository; the frontend mirrors it as `DEFAULT_COVER_URL` in
 `src/services/covers.js`. It is delivered through the same render-on-miss path as every other
 cover.
+
+Besides glyph covers there is an aspect mode (`app/services/wiki_covers.py`): the key
+`asp:<planetA>:<aspektwort>:<planetB>` (also `asp:<aspektwort>` for a lone aspect sign) names
+Planet A, an aspect word and Planet B in that order. `parse_aspect_key()` is the single parser
+every validation point goes through — the ten font planets, Earth excluded because it has no
+font glyph and is never an aspect partner, and the seven aspect words. The order is kept (the
+same planet may stand on both sides). Aspect covers use the `aspect` hash payload with
+`ASPECT_LAYOUT` and the same `COVER_RENDER_VERSION = '4'`; a bump of the render version changes
+all cover URLs at once, which is why an upgrade requires a wiki rebuild.
+
+### Combin calculation
+
+`app/services/combin.py` computes the Combin moment from two resolved UTC birth instants plus
+their latitudes/longitudes (Typ-64 project rule, no astro.com matching): the time mean is the
+arithmetic mean of the two UTC Julian days, the place mean is the arithmetic mean of latitude
+and longitude separately (not spherical). The target MC is the shorter-arc midpoint of the two
+radix MCs (each from `houses(jd, 0.0, longitude)[9]`); from a distance of 179.5 degrees the
+midpoint is ambiguous and the candidate nearer 0 degrees Aries is chosen. An analytic start
+value (ARMC and obliquity) is refined by at most three Newton steps, with bisection only inside
+a plus/minus 30-minute window; non-convergence raises instead of returning a silent result.
+`_utc_from_jd` applies the Julian calendar before `GREGORIAN_START_JD` (2299160.5). A missing
+birth hour has already been resolved to 12:00 by the birth-data layer
+(`app/services/birth_data.py`) before this pure function sees the instants; the function itself
+takes no timezone strings and has no silent UTC fallback.
+
+### Time conversion helper
+
+All router local-to-UTC conversions go through `local_wall_to_utc` in
+`app/services/tz_conversion.py` (`zoneinfo` on the packaged `tzdata`, not system zone data);
+`utc_julday_components` in the same module wraps it for Julian-day callers so the UTC date
+and hour always come as a pair. What an unknown or malformed zone does depends on the caller
+(behaviour preserved per router, D-07): the Combin endpoints reject it — `UnknownZoneError`
+(a `ValueError` subclass) is answered with 422 before the generic 400 path for other invalid
+birth data; a few callers silently fall back to the wall time read as UTC (`/ascendant`,
+`birth_data._birth_time_utc`, `horoscope_graphics._decimal_hour`); the remaining routers
+keep the local wall time unchanged. Ambiguous and nonexistent wall times follow the former
+`pytz` `is_dst=True` rule. Before 1902 this differs from the former `pytz` result because the
+old library used local mean time: measured on 1901-06-15 12:00, the helper is 7 minutes
+(Europe/Berlin) and 26 minutes (Europe/Zurich) away from the `pytz` value — these amounts are
+pinned by the dedicated tz-helper comparison test. From 1902 to 2037 the helper matches the `pytz` oracle, and the
+2038 case (2040-07-01 12:00 Europe/Berlin = 10:00 UTC) is correct.
 
 ### Home page curation
 

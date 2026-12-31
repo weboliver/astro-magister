@@ -247,6 +247,17 @@ const jahr = new Date().getFullYear()
                   </a>
                   <span class="app-nav-lock-hint" id="nav-hint-anon-synastrie">Anmelden erforderlich</span>
                 </li>
+                <li class="app-nav-item app-nav-anon-only">
+                  <a
+                    class="app-nav-sub-link app-nav-sub-link-locked"
+                    href="/login?next=%2Fcombin-transite"
+                    data-locked="anmeldung"
+                    aria-describedby="nav-hint-anon-combin-transite"
+                  >
+                    <span class="app-nav-sub-label">Combin-Transite</span>
+                  </a>
+                  <span class="app-nav-lock-hint" id="nav-hint-anon-combin-transite">Anmelden erforderlich</span>
+                </li>
                 <li class="app-nav-item app-nav-auth-only">
                   <a class="app-nav-sub-link" href="/horoscope">Horoskop</a>
                 </li>
@@ -264,6 +275,9 @@ const jahr = new Date().getFullYear()
                 </li>
                 <li class="app-nav-item app-nav-auth-only">
                   <a class="app-nav-sub-link" href="/synastrie">Synastrie</a>
+                </li>
+                <li class="app-nav-item app-nav-auth-only">
+                  <a class="app-nav-sub-link" href="/combin-transite">Combin-Transite</a>
                 </li>
               </ul>
             </li>

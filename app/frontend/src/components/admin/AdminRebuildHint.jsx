@@ -4,7 +4,9 @@
  * Der Serverstempel (`GET /wiki/content-stamp`) ist die Wahrheit; der Browser merkt sich nur
  * den Stempel, den der Admin bereits quittiert hat. Verglichen werden deshalb **Werte**, nie
  * ein Boolean: ein Boolean bliebe nach der ersten Quittung für immer still, obwohl eine
- * spätere Bildänderung den Stempel erneut bewegt.
+ * spätere Bildänderung den Stempel erneut bewegt. Verglichen wird der kombinierte Wert
+ * `${stamp}|${render_version}` (WR-01), damit auch ein reiner Renderer-Bump ohne
+ * Inhaltsänderung den Hinweis auslöst; angezeigt wird nur das ISO-Datum davor.
  *
  * Der Hinweis verschwindet ausschließlich über „Als erledigt markieren“ oder über einen
  * erfolgreichen Build im Tab „Einstellungen → Build Wiki“ (`AdminBuildWikiTab` quittiert den
@@ -69,7 +71,9 @@ export default function AdminRebuildHint(){
     }
   }, [])
 
-  const meta = formatStamp(stamp)
+  // `stamp` holds the combined `${stamp}|${render_version}` value (WR-01) that is
+  // acknowledged and compared; only the part before '|' is the ISO date `formatStamp` parses.
+  const meta = formatStamp(stamp ? String(stamp).split('|')[0] : stamp)
   const visible = Boolean(stamp) && stamp !== acknowledged
 
   if (!visible) return null

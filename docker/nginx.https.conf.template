@@ -123,6 +123,27 @@ server {
     sub_filter_once off;
     sub_filter '<script' '<script nonce="$request_id"';
 
+    # Phase 71 (D-10): Only the cover previews get their own, higher limit — opening the
+    # cover picker loads 35 tiles at once and must not exhaust the api burst. This is the
+    # longest ^~ prefix, so it wins over /api/ below; the proxy block is repeated verbatim
+    # and, like /api/, this location carries NO own header directive (it inherits the
+    # complete server-level set including HSTS).
+    location ^~ /api/wiki/cover-preview {
+        limit_req zone=coverpreview burst=100 nodelay;
+        rewrite ^/api/(.*)$ /$1 break;
+        proxy_pass http://api:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
     # The ^~ modifier locks the API namespace against future regex locations.
     # It is functionally inert today (the only regex location matches /astro-wiki/),
     # so keep it: it is required by the Phase 37 roadmap constraint. Do not "clean up".

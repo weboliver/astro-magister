@@ -13,11 +13,23 @@ import { useFollowupManager } from '../hooks/useFollowupManager'
 import { useInterpretationThread } from '../hooks/useInterpretationThread'
 import { formatStreamErrorMessage } from '../utils/streamErrors'
 import { normalizeAdditionalQuestion } from '../utils/aiPrompt'
+import { titleSourceFromInterpretation } from '../utils/interpretationTitle'
 import { formatDateTimeValue } from '../utils/dateTime'
 import { createPickerOptions } from '../utils/pickerLocale'
 
 const sharedTransitsCache = new Map()
 const STORAGE_KEY = 'astronex_transits_payload'
+
+/**
+ * Vergleicht einen gespeicherten Titelteil mit dem aktuellen Formularwert (WR-02). Fehlende
+ * oder unlesbare gespeicherte Teile gelten nicht als Abweichung (D-05).
+ */
+function titlePartMatches(stored, current) {
+  if (stored === null || stored === undefined || stored === '') return true
+  const expected = Number(stored)
+  if (!Number.isFinite(expected)) return true
+  return Number(current) === expected
+}
 
 export default function Transits() {
   // Sechste Seite am Thread (D-13): derselbe Hook wie die fünf Hook-Seiten, aber in diesem
@@ -382,6 +394,18 @@ export default function Transits() {
     setLoading(true); setResp(null)
     setImageError('')
     thread.reset()
+    // 68.1 D-04/D-06: Titel aus derselben Payload-Momentaufnahme wie der Stream-Request; die
+    // gespeicherten Datums-/Uhrzeitkomponenten gelten unverändert (keine Zonenumrechnung).
+    const td = transitPayload.transitdate
+    thread.setTitleSource({
+      contextType: 'transits',
+      personAId: transitPayload.person_id,
+      year: td.year,
+      month: td.month,
+      day: td.day,
+      hour: td.hour,
+      minute: td.minute,
+    })
     // Der Stream gehört zum Kontext dieses Klicks: nach einem Personenwechsel, Logout oder
     // dem Laden einer anderen Auswertung sind seine Rückrufe wirkungslos.
     const session = thread.bind()
@@ -414,6 +438,7 @@ export default function Transits() {
           metaData = data
           if (session.isLive()) setResp({ ok: true, data: { ...data, summary: streamedSummary } })
         },
+        onStatus: () => session.markThinking(),
         onSummaryDelta: (content) => {
           streamedSummary += content
           session.appendDelta(content)
@@ -469,7 +494,7 @@ export default function Transits() {
   }, [
     additionalQuestion, currentFollowup, transitPayload, computeGraphicSize, computeCacheKey,
     displayChartBlob, chartImage, persistPayload, activeInterpretationId, followupHooks.submitFollowup,
-    thread.reset, thread.bind,
+    thread.reset, thread.setTitleSource, thread.bind,
   ])
 
   // Pending auto-fetch from sessionStorage hydration
@@ -492,7 +517,7 @@ export default function Transits() {
     // D-01/D-13: die Runden entstehen direkt aus `role` + `position` — kein String-Aufbau und
     // keine Vorbefüllung des optionalen Feldes. Transits liest damit wie die fünf Hook-Seiten
     // aus derselben einen Anzeigequelle.
-    thread.initFromHistory(interp.messages)
+    thread.initFromHistory(interp.messages, titleSourceFromInterpretation(interp))
     // Veralteten Erstantwort-Fehler verwerfen (sonst alter Fehlerkasten + zweiter Upsell-Link, D-15).
     setResp((prev) => (prev && prev.ok === false ? null : prev))
     setShowSummary(true)
@@ -504,6 +529,17 @@ export default function Transits() {
     }
     setCurrentFollowup('')
   }
+
+  // WR-02: Grafik und Chart-Daten nur drucken, wenn der aktuelle Stichtag noch zur Antwort
+  // passt. Fehlende gespeicherte Teile zählen nicht als Abweichung (D-05).
+  const titleSource = thread.titleSource
+  const chartMatchesAnswer = !titleSource || (
+    titlePartMatches(titleSource.year, tyear)
+    && titlePartMatches(titleSource.month, tmonth)
+    && titlePartMatches(titleSource.day, tday)
+    && titlePartMatches(titleSource.hour, thour)
+    && titlePartMatches(titleSource.minute, tminute)
+  )
 
   const pageState = {
     resp, setResp,
@@ -557,6 +593,7 @@ export default function Transits() {
       chartMinHeight={420}
       chartType="transits"
       chartDataPayload={transitPayload}
+      chartMatchesAnswer={chartMatchesAnswer}
       questionPlaceholder="Optional: Welche konkrete Transit-Frage soll die KI zusätzlich beantworten?"
       state={pageState}
     >

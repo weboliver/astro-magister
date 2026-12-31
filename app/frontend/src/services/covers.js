@@ -21,4 +21,4 @@
  * Standardbild für Einträge ohne eigenes Cover (Startseite, App-Wiki, Artikelkopf).
  * @type {string}
  */
-export const DEFAULT_COVER_URL = '/static/wiki-covers/08becb2c363dbdcffec65e613dc6e409.webp'
+export const DEFAULT_COVER_URL = '/static/wiki-covers/c8139a7455d790343da99fd3d28bd99c.webp'

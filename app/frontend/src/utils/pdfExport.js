@@ -18,8 +18,12 @@ import { formatDegreeMinute, formatOrb, chartDataGroupHasRows } from './chartDat
  * @param {Function}    [opts.loadChartData]     Liefert die Chartdaten (`{ groups: [...] }`) oder
  *                                               `null`; wird erst nach dem Öffnen des Fensters
  *                                               aufgerufen. Ohne Daten druckt das PDF ohne Tabellen.
+ * @param {Array<{label: string, value: string}>} [opts.metaRows] Optionale Meta-Zeilen (z. B.
+ *                                               für zwei Personen und Stichtag). Sind sie nicht leer,
+ *                                               ersetzen sie die Personen-Zeilen; ohne sie bleibt
+ *                                               der Kopf unverändert.
  */
-export async function printInterpretationAsPdf(title, element, { personName, birthDate, birthCity, birthRegionCode, birthCountryCode, additionalQuestion, imageUrl, loadChartData } = {}) {
+export async function printInterpretationAsPdf(title, element, { personName, birthDate, birthCity, birthRegionCode, birthCountryCode, additionalQuestion, imageUrl, loadChartData, metaRows } = {}) {
   if (!element) return
 
   // Das Fenster wird ZUERST geöffnet, noch im Gesten-Kontext des Klicks (IN-08). Vorher stand
@@ -92,15 +96,32 @@ export async function printInterpretationAsPdf(title, element, { personName, bir
   }
 
   const displayName = personName ? personName.charAt(0).toUpperCase() + personName.slice(1) : ''
-  const metaHasContent = personName || birthDate || birthPlace || additionalQuestion
-  const metaBlock = metaHasContent ? `
+  const hasMetaRows = Array.isArray(metaRows) && metaRows.length > 0
+  const metaHasContent = hasMetaRows || personName || birthDate || birthPlace || additionalQuestion
+  let metaBlock = ''
+  if (hasMetaRows) {
+    const metaRowHtml = (label, value) => `<div class="pdf-meta-row"><span class="pdf-meta-label">${escapeHtml(label)}:</span> <span>${escapeHtml(value)}</span></div>`
+    const rowsHtml = metaRows
+      .filter((row) => row && row.value !== null && row.value !== undefined && String(row.value) !== '')
+      .map((row) => metaRowHtml(row.label ?? '', row.value))
+      .join('\n      ')
+    const questionHtml = additionalQuestion ? metaRowHtml('Erste Frage', additionalQuestion) : ''
+    metaBlock = `
+    <div class="pdf-meta-block">
+      ${rowsHtml}
+      ${questionHtml}
+    </div>
+    <hr>`
+  } else if (metaHasContent) {
+    metaBlock = `
     <div class="pdf-meta-block">
       ${displayName  ? `<div class="pdf-meta-row"><span class="pdf-meta-label">Person:</span> <span>${escapeHtml(displayName)}</span></div>` : ''}
       ${birthDate    ? `<div class="pdf-meta-row"><span class="pdf-meta-label">Geburtsdatum:</span> <span>${escapeHtml(birthDate)}</span></div>` : ''}
       ${birthPlace   ? `<div class="pdf-meta-row"><span class="pdf-meta-label">Geburtsort:</span> <span>${escapeHtml(birthPlace)}</span></div>` : ''}
       ${additionalQuestion ? `<div class="pdf-meta-row"><span class="pdf-meta-label">Erste Frage:</span> <span>${escapeHtml(additionalQuestion)}</span></div>` : ''}
     </div>
-    <hr>` : ''
+    <hr>`
+  }
 
   const chartData = await chartDataPromise
   const imageHtml = imageDataUrl

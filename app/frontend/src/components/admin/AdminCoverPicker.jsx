@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { apiUrl, get } from '../../services/api'
 
 /**
- * The 23 tile images use one fixed neutral pair, delivered by the server as
+ * The tile images use one fixed neutral pair, delivered by the server as
  * `tile_background`/`tile_glyph_color` in `GET /wiki/cover-options` — no preset key is
  * hard-coded here. Tiles load once per dialog with the same colours, so clicking a swatch
  * does not re-fetch 23 images. Only the large preview carries the live selection.
@@ -45,6 +45,13 @@ function presetName(presets, key){
  * the editor form through its existing save button — this dialog only calls
  * `onApply({ glyph, bg, fg })`.
  *
+ * Besides the glyph tiles there is an aspect mode (Phase 70): three server-driven
+ * dropdowns (planet A, aspect word, planet B) compose the `asp:<a>:<word>:<b>`
+ * key into the same `selection.glyph` — the single selection truth of the dialog.
+ * Until all three dropdowns are chosen the selection stays empty (no preview, no
+ * apply). The dialog mode derives from the stored key on open (`asp:` prefix);
+ * switching modes discards the other mode's unsaved selection, bg/fg stay.
+ *
  * @component
  * @param {Object} props - Component props
  * @param {boolean} props.open - Whether the dialog is visible
@@ -58,6 +65,12 @@ export default function AdminCoverPicker({ open, value, suggestion, onApply, onC
   const [options, setOptions] = useState(null)
   const [optionsError, setOptionsError] = useState('')
   const [selection, setSelection] = useState({ glyph: null, bg: null, fg: null })
+  // Aspekt-Modus (D-01/D-03): Modus und Dropdown-Werte sind lokale Zusatzwerte;
+  // erst die vollständige Auswahl landet als `asp:`-Schlüssel in `selection.glyph`.
+  const [mode, setMode] = useState('glyph')
+  const [planetA, setPlanetA] = useState('')
+  const [aspectWord, setAspectWord] = useState('')
+  const [planetB, setPlanetB] = useState('')
   const [previewSrc, setPreviewSrc] = useState('')
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState('')
@@ -71,7 +84,7 @@ export default function AdminCoverPicker({ open, value, suggestion, onApply, onC
   const valueBg = value?.bg || null
   const valueFg = value?.fg || null
 
-  // Options come from the server once per open (44 names/hex values, a deploy changes them).
+  // Options come from the server once per open (names/hex values, a deploy changes them).
   useEffect(() => {
     if (!open) return undefined
     let cancelled = false
@@ -97,10 +110,35 @@ export default function AdminCoverPicker({ open, value, suggestion, onApply, onC
   }, [open])
 
   // Der Dialog arbeitet auf einer lokalen Kopie der Auswahl; erst „Bild übernehmen" schreibt sie zurück.
+  // Der Modus folgt allein aus dem gespeicherten Schlüssel (D-03): ein dreiteiliges
+  // `asp:` stellt Aspekt-Modus und Dropdowns wieder her; ein einzelnes `asp:<wort>`
+  // bleibt eine Glyph-Kachel im Glyph-Modus, sonst Glyph-Modus mit geleerten Dropdowns.
   useEffect(() => {
     if (!open) return
+    const aspParts = typeof valueGlyph === 'string' && valueGlyph.startsWith('asp:')
+      ? valueGlyph.split(':')
+      : []
+    if (aspParts.length === 4){
+      setMode('aspect')
+      setPlanetA(aspParts[1] || '')
+      setAspectWord(aspParts[2] || '')
+      setPlanetB(aspParts[3] || '')
+    }else{
+      setMode('glyph')
+      setPlanetA('')
+      setAspectWord('')
+      setPlanetB('')
+    }
     setSelection({ glyph: valueGlyph, bg: valueBg, fg: valueFg })
   }, [open, valueGlyph, valueBg, valueFg])
+
+  // Im Aspekt-Modus ist `selection.glyph` nur bei vollständiger Auswahl gesetzt
+  // (D-02: leer = keine Vorschau, kein Übernehmen); bg/fg bleiben unberührt.
+  useEffect(() => {
+    if (mode !== 'aspect') return
+    const nextGlyph = planetA && aspectWord && planetB ? `asp:${planetA}:${aspectWord}:${planetB}` : null
+    setSelection((current) => (current.glyph === nextGlyph ? current : { ...current, glyph: nextGlyph }))
+  }, [mode, planetA, aspectWord, planetB])
 
   const glyphColorPresets = Array.isArray(options?.glyph_colors) ? options.glyph_colors : []
 
@@ -143,7 +181,7 @@ export default function AdminCoverPicker({ open, value, suggestion, onApply, onC
       .map((preset) => preset.name)
     : []
 
-  /** Tile image: the server's fixed neutral pair, so the 23 images load once per dialog. */
+  /** Tile image: the server's fixed neutral pair, so all tile images load once per dialog. */
   function tileUrl(glyphKey){
     if (!glyphKey || !tileBackgroundHex || !tileGlyphHex) return ''
     return apiUrl(
@@ -257,8 +295,12 @@ export default function AdminCoverPicker({ open, value, suggestion, onApply, onC
   }
 
   // Beim Öffnen bekommt die gewählte Kachel den Fokus, sonst die erste.
+  // Im Aspekt-Modus gibt es keine Kacheln — der Effekt überspringt dann ganz
+  // (weder aus dem lokalen Modus noch aus einem gespeicherten `asp:`-Schlüssel).
   useEffect(() => {
     if (!open || !options) return
+    if (mode === 'aspect') return
+    if (typeof valueGlyph === 'string' && valueGlyph.startsWith('asp:') && valueGlyph.split(':').length === 4) return
     const container = bodyRef.current
     if (!container || typeof container.querySelector !== 'function') return
     const target = selection.glyph
@@ -279,12 +321,39 @@ export default function AdminCoverPicker({ open, value, suggestion, onApply, onC
   // Häuser sind im Backend gezeichnete Räder (kein Font-Zeichen) — die Familie liefert die
   // Gruppe, der Server die Namen, das Frontend bleibt frei von Glyphenwissen.
   const houseGlyphs = glyphs.filter((item) => item.family === 'house')
+  // Einzelne Aspektzeichen als Kacheln im Glyph-Modus (Schlüssel `asp:<wort>`,
+  // Namen ausschließlich aus der Serverliste `aspect_glyphs`).
+  const aspectGlyphs = Array.isArray(options?.aspect_glyphs) ? options.aspect_glyphs : []
   const visibleGlyphColors = glyphColorPresets.filter(
     (preset) => !selection.bg || (Array.isArray(preset.allowed_for) && preset.allowed_for.includes(selection.bg)),
   )
-  const glyphName = presetName(glyphs, selection.glyph)
+  const glyphName = presetName(glyphs, selection.glyph) || presetName(aspectGlyphs, selection.glyph)
   const backgroundName = presetName(backgrounds, selection.bg)
   const glyphColorName = presetName(glyphColorPresets, selection.fg)
+
+  // Aspekt-Namen kommen ausschließlich aus den Serverlisten (`aspect_planets`/
+  // `aspects`) — das Frontend kennt keine Planeten-/Aspektnamen selbst (D-01).
+  const aspectPlanets = Array.isArray(options?.aspect_planets) ? options.aspect_planets : []
+  const aspects = Array.isArray(options?.aspects) ? options.aspects : []
+  const aspectPlanetAName = presetName(aspectPlanets, planetA)
+  const aspectWordName = presetName(aspects, aspectWord)
+  const aspectPlanetBName = presetName(aspectPlanets, planetB)
+  const aspectGlyphName = aspectPlanetAName && aspectWordName && aspectPlanetBName
+    ? `${aspectPlanetAName} ${aspectWordName} ${aspectPlanetBName}`
+    : ''
+  const previewGlyphName = mode === 'aspect' ? aspectGlyphName : glyphName
+
+  /** Moduswechsel verwirft die ungespeicherte Auswahl des anderen Modus (D-03); bg/fg bleiben stehen. */
+  function switchMode(nextMode){
+    if (nextMode === mode) return
+    setMode(nextMode)
+    if (nextMode === 'aspect'){
+      setPlanetA('')
+      setAspectWord('')
+      setPlanetB('')
+    }
+    setSelection((current) => (current.glyph === null ? current : { ...current, glyph: null }))
+  }
 
   function chooseBackground(bgKey){
     setSelection((current) => {
@@ -344,7 +413,7 @@ export default function AdminCoverPicker({ open, value, suggestion, onApply, onC
         <div className="admin-panel-header">
           <div>
             <h3 id={OPTIONS_TITLE_ID}>Artikelbild wählen</h3>
-            <p>Wähle Symbol, Hintergrund und Symbolfarbe. Die Vorschau zeigt das fertige Bild in 400 × 210.</p>
+            <p>Wähle Symbol oder Aspekt, Hintergrund und Symbolfarbe. Die Vorschau zeigt das fertige Bild in 400 × 210.</p>
           </div>
           <div className="admin-action-group">
             <button type="button" className="admin-secondary-button" data-testid="admin-cover-cancel" onClick={onCancel}>
@@ -376,7 +445,7 @@ export default function AdminCoverPicker({ open, value, suggestion, onApply, onC
                   className={previewLoading ? 'admin-cover-preview admin-cover-preview-pending' : 'admin-cover-preview'}
                   data-testid="admin-cover-preview"
                   src={previewSrc}
-                  alt={'Vorschau: ' + (glyphName || selection.glyph) + ' auf ' + (backgroundName || '–') + ', Symbolfarbe ' + (glyphColorName || '–')}
+                  alt={'Vorschau: ' + (previewGlyphName || (mode === 'aspect' ? '–' : selection.glyph)) + ' auf ' + (backgroundName || '–') + ', Symbolfarbe ' + (glyphColorName || '–')}
                 />
               ) : null}
               {selection.glyph && !previewSrc ? <div className="admin-cover-placeholder" /> : null}
@@ -428,6 +497,9 @@ export default function AdminCoverPicker({ open, value, suggestion, onApply, onC
                   )
                 })}
               </div>
+              {mode === 'aspect' ? (
+                <p className="admin-cover-note" data-testid="admin-cover-aspect-hint">Das Aspektzeichen erscheint in seiner Huber-Farbe; die Symbolfarbe gilt nur für die beiden Planeten.</p>
+              ) : null}
               {lightBackgroundGlyphNames.length === 1 ? (
                 <p className="admin-cover-note">Auf hellem Hintergrund gibt es nur die Symbolfarbe {lightBackgroundGlyphNames[0]}.</p>
               ) : null}
@@ -436,12 +508,80 @@ export default function AdminCoverPicker({ open, value, suggestion, onApply, onC
 
           <div className="admin-cover-column admin-cover-column-glyphs">
             {!options && !optionsError ? <p className="admin-cover-note">Lade Bildoptionen …</p> : null}
-            {tilesUnavailable ? (
-              <div className="admin-message admin-error" role="alert" data-testid="admin-cover-tiles-error">{TILE_ERROR_TEXT}</div>
-            ) : null}
-            {renderGlyphGroup('Tierkreiszeichen', zodiacGlyphs)}
-            {renderGlyphGroup('Planeten', planetGlyphs)}
-            {renderGlyphGroup('Häuser', houseGlyphs)}
+            <div className="admin-action-group" role="group" aria-label="Auswahlmodus">
+              <button
+                type="button"
+                className={mode === 'glyph' ? 'admin-primary-button' : 'admin-secondary-button'}
+                aria-pressed={mode === 'glyph'}
+                data-testid="admin-cover-mode-glyph"
+                onClick={() => switchMode('glyph')}
+              >
+                Glyph
+              </button>
+              <button
+                type="button"
+                className={mode === 'aspect' ? 'admin-primary-button' : 'admin-secondary-button'}
+                aria-pressed={mode === 'aspect'}
+                data-testid="admin-cover-mode-aspect"
+                onClick={() => switchMode('aspect')}
+              >
+                Aspekt
+              </button>
+            </div>
+            {mode === 'glyph' ? (
+              <>
+                {tilesUnavailable ? (
+                  <div className="admin-message admin-error" role="alert" data-testid="admin-cover-tiles-error">{TILE_ERROR_TEXT}</div>
+                ) : null}
+                {renderGlyphGroup('Tierkreiszeichen', zodiacGlyphs)}
+                {renderGlyphGroup('Planeten', planetGlyphs)}
+                {renderGlyphGroup('Häuser', houseGlyphs)}
+                {renderGlyphGroup('Aspekte', aspectGlyphs)}
+              </>
+            ) : (
+              <section className="admin-cover-group">
+                <h4>Aspekt</h4>
+                <label className="admin-field">
+                  <span>Planet A</span>
+                  <select
+                    data-testid="admin-cover-aspect-planet-a"
+                    value={planetA}
+                    onChange={(event) => setPlanetA(event.target.value)}
+                  >
+                    <option value="">Bitte wählen</option>
+                    {aspectPlanets.map((preset) => (
+                      <option key={'aspect-planet-a-' + preset.key} value={preset.key}>{preset.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="admin-field">
+                  <span>Aspekt</span>
+                  <select
+                    data-testid="admin-cover-aspect-word"
+                    value={aspectWord}
+                    onChange={(event) => setAspectWord(event.target.value)}
+                  >
+                    <option value="">Bitte wählen</option>
+                    {aspects.map((preset) => (
+                      <option key={'aspect-word-' + preset.key} value={preset.key}>{preset.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="admin-field">
+                  <span>Planet B</span>
+                  <select
+                    data-testid="admin-cover-aspect-planet-b"
+                    value={planetB}
+                    onChange={(event) => setPlanetB(event.target.value)}
+                  >
+                    <option value="">Bitte wählen</option>
+                    {aspectPlanets.map((preset) => (
+                      <option key={'aspect-planet-b-' + preset.key} value={preset.key}>{preset.name}</option>
+                    ))}
+                  </select>
+                </label>
+              </section>
+            )}
           </div>
         </div>
       </div>

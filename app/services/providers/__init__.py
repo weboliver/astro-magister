@@ -70,12 +70,16 @@ class ChatProvider(ABC):
 
     @abstractmethod
     async def stream_messages(
-        self, messages: list[dict[str, str]]
+        self, messages: list[dict]
     ) -> AsyncIterator[str]:
         """Stream completion from a pre-built message list.
 
         Used for followup questions where the full conversation
         history must be sent (not just summary + system_prompt).
+        Replay-Nachrichten koennen Content-Listen tragen (z. B. ThinkChunks
+        ab 70.1) — deshalb ``list[dict]`` statt ``list[dict[str, str]]``.
+        Optionale Provider-Attribute fuer Denk-Status/-Bloecke gehoeren
+        nicht zum ABC-Vertrag; Perplexity setzt sie nie.
         """
         ...
 
@@ -90,6 +94,33 @@ class ChatProvider(ABC):
 
 
 KNOWN_PROVIDERS: list[str] = ["perplexity", "mistral"]
+
+
+# Fester Fehlertext für eine unerwartete Ausnahme im Stream (IN-06, GitHub Code Scanning
+# py/stack-trace-exposure, Alerts #3–#10). Der Wortlaut ist absichtlich derselbe wie
+# `STREAM_TEXT.standardStream` in `app/frontend/src/utils/streamErrors.js`: Backend und
+# Frontend werden getrennt ausgeliefert, deshalb steht die eine Aussage an zwei Stellen —
+# wer sie ändert, ändert beide. Diese Definition ist die einzige Literalquelle im Backend;
+# `app/routers/_sse_utils.py` importiert sie von hier.
+STREAM_ERROR_DETAIL = "Bei der Erstellung der Antwort ist ein Fehler aufgetreten."
+
+# Feste, anbieterneutrale Nutzertexte je Fehlergrund (D-01/D-02). Kein Provider-, SDK-,
+# Key- oder `.env`-Name und kein Ausnahmetext; Details bleiben im Server-Log.
+PROVIDER_ERROR_DETAILS = {
+    "rate_limited": (
+        "Der KI-Dienst ist derzeit ausgelastet. "
+        "Bitte versuchen Sie es in einem Moment erneut."
+    ),
+    "timeout": (
+        "Die Anfrage an den KI-Dienst hat zu lange gedauert. "
+        "Bitte versuchen Sie es erneut."
+    ),
+    "auth_config": (
+        "Die KI-Auswertung ist derzeit nicht verfügbar. "
+        "Bitte informieren Sie den Betreiber."
+    ),
+    "unexpected": STREAM_ERROR_DETAIL,
+}
 
 
 class ProviderUnavailable(HTTPException):
@@ -116,6 +147,23 @@ class ProviderUnavailable(HTTPException):
                 'Bitte den Betreiber informieren.'
             ),
         )
+        self.reason = reason
+
+
+class ProviderRequestFailed(HTTPException):
+    """KI-Anbieter-Anfrage fehlgeschlagen — fester deutscher Text je Grund (D-01/D-02).
+
+    ``reason`` ist nur ein Schlüssel für das Server-Log; ``detail`` stammt ausschließlich
+    aus :data:`PROVIDER_ERROR_DETAILS`. Die Klasse erbt bewusst von
+    ``fastapi.HTTPException``: ``stream_error_event`` reicht das bewusst formulierte Detail
+    unverändert als SSE-``error``-Event durch, und Klartext-Router geben es per
+    ``except HTTPException: raise`` weiter. Kein Provider-, SDK-, Key- oder ``.env``-Name
+    und kein Ausnahmetext im Nutzertext.
+    """
+
+    def __init__(self, reason: str = "unexpected") -> None:
+        detail = PROVIDER_ERROR_DETAILS.get(reason, PROVIDER_ERROR_DETAILS["unexpected"])
+        super().__init__(status_code=503, detail=detail)
         self.reason = reason
 
 

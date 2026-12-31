@@ -121,6 +121,17 @@ class UserInterpretation(Base):
         order_by="UserInterpretationMessage.position",
     )
 
+    # Denk-Blöcke (Phase 70.1, D-11/D-15): eigene Tabelle, damit sie nie über
+    # MessageOut in die API gelangen (D-12); Löschung ausschließlich per
+    # FK-Kaskade zusammen mit der Auswertung.
+    thinking_blocks = relationship(
+        "UserInterpretationThinkingBlock",
+        back_populates="interpretation",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="UserInterpretationThinkingBlock.position",
+    )
+
 
 class UserInterpretationMessage(Base):
     """Eine einzelne Nachricht (Frage oder KI-Antwort) in einer Interpretations-Session.
@@ -160,4 +171,55 @@ class UserInterpretationMessage(Base):
     interpretation = relationship(
         "UserInterpretation",
         back_populates="messages",
+    )
+
+
+class UserInterpretationThinkingBlock(Base):
+    """Serialisierte ThinkChunks einer Assistant-Nachricht (Phase 70.1, D-11).
+
+    Eine Zeile je Gesprächsrunde (``position`` = Position der zugehörigen
+    Assistant-Nachricht). ``blocks`` ist JSON der serialisierten Blöcke inkl.
+    ``signature``/``closed`` — nur zum Replay bei Folgefragen desselben
+    Modells und derselben Denkstufe (D-13/D-14). Die Inhalte werden nie
+    ausgeliefert (D-12) und ausschließlich über die FK-Kaskade gelöscht
+    (D-15): kein Feld hiervon darf je in ``MessageOut`` auftauchen.
+    """
+
+    __tablename__ = "user_interpretation_thinking_blocks"
+
+    # WR-07: genau eine Zeile je Runde. Der zusammengesetzte Index ist
+    # unique und ersetzt den früheren Einzelindex auf ``interpretation_id``
+    # (er beginnt mit derselben Spalte und deckt dessen Abfragen ab).
+    __table_args__ = (
+        Index("ix_utb_interpretation_position", "interpretation_id", "position", unique=True),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+
+    interpretation_id = Column(
+        Integer,
+        ForeignKey("user_interpretations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    # Gesprächsrunden-Position der zugehörigen Assistant-Nachricht
+    position = Column(Integer, nullable=False)
+
+    # Modell, von dem die Blöcke stammen (Replay nur bei Übereinstimmung, D-14)
+    model = Column(String(64), nullable=False)
+
+    # Denkstufe des Modells (z. B. "none"/"low"/"medium"/"high"); nullable für
+    # Antworten ohne gesetzte Denkstufe
+    reasoning_effort = Column(String(16), nullable=True)
+
+    # JSON der serialisierten ThinkChunks in gesendeter Reihenfolge
+    blocks = Column(Text, nullable=False)
+
+    created = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    interpretation = relationship(
+        "UserInterpretation",
+        back_populates="thinking_blocks",
     )

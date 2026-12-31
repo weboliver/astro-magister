@@ -76,6 +76,7 @@ export async function streamFollowupIntoThread(interpretationId, question, { thr
   let outcome = { status: 'aborted' }
   try {
     await streamFollowup(interpretationId, question, {
+      onStatus: () => session.markThinking(),
       onDelta: (chunk) => session.appendDelta(chunk),
       onDone: (summary) => {
         outcome = { status: 'done' }

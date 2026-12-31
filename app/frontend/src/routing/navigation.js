@@ -16,10 +16,10 @@ import { matchPath } from 'react-router'
 import { pages } from './pages'
 
 /**
- * Die sechs Rechner in fester Reihenfolge.
+ * Die sieben Rechner in fester Reihenfolge.
  * @type {string[]}
  */
-export const CALCULATOR_KEYS = ['horoscope', 'mondknoten', 'transits', 'solar', 'agepoints', 'synastrie']
+export const CALCULATOR_KEYS = ['horoscope', 'mondknoten', 'transits', 'solar', 'agepoints', 'synastrie', 'combinTransite']
 
 /**
  * Linke Seite des Headers: Startseite, Wiki und die Gruppe „Auswertungen".

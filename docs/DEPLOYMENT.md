@@ -28,7 +28,7 @@ The whole stack runs from [`docker/docker-compose.yml`](../docker/docker-compose
 
 Container names are `<project>-<service>`; the table shows the default project `astronex`. The ports `5433`, `80` and `443` are fixed, so two stacks cannot run side by side on the same host without editing the compose file.
 
-Persistent data lives in named volumes: `docker_postgres_data` (mounted at `/var/lib/postgresql`), `docker_valkey_data` (mounted at `/data`), `docker_letsencrypt_data`, `docker_certbot_webroot`. The `docker_` prefix is the historical default (`ASTRONEX_VOLUME_PREFIX`); a stack with a different project name uses `<project>_` instead. The pre-Valkey volume docker_redis_data must not be re-attached: its files carry `REDIS0012`, which Valkey 9.2.1 rejects under the default `rdb-version-check strict`, so the container would never become healthy; the store starts empty instead (measured 2026-12-01: 0 keys), and tokens revoked before the switch stay valid until they expire.
+Persistent data lives in named volumes: `docker_postgres_data` (mounted at `/var/lib/postgresql`), `docker_valkey_data` (mounted at `/data`), `docker_letsencrypt_data`, `docker_certbot_webroot`, `docker_nginx_logs` (mounted at `/var/log/nginx`; excluded from long-term backups). The `docker_` prefix is the historical default (`ASTRONEX_VOLUME_PREFIX`); a stack with a different project name uses `<project>_` instead. The pre-Valkey volume docker_redis_data must not be re-attached: its files carry `REDIS0012`, which Valkey 9.2.1 rejects under the default `rdb-version-check strict`, so the container would never become healthy; the store starts empty instead (measured 2026-12-01: 0 keys), and tokens revoked before the switch stay valid until they expire.
 
 Key wiring between services:
 
@@ -104,8 +104,8 @@ docker/build.sh
 #    run stable for a while (docker ps -a shows what is left)
 docker ps -a
 
-# 9. verify: /health answers ok, login works, persons and interpretations are present
-curl -fsS https://<your-host>/api/health
+# 9. verify: /health answers with the running release version, login works, persons and interpretations are present
+curl -fsS https://<your-host>/api/health | grep -E '"version":\s*"1\.3"'
 ```
 
 The way back is the PostgreSQL 16 rollback section below: revert the Compose file to the 1.2 image
@@ -116,6 +116,40 @@ revoked before the switch stay valid until they expire, while refresh-token revo
 `refresh_tokens` table in PostgreSQL and is not affected — and the store's data volume, which is not
 reused; the new store starts empty (measured 2026-12-01: 0 keys), exactly as the one-time-loss note in
 [CONFIGURATION.md](CONFIGURATION.md#one-time-loss-when-moving-from-redis-to-valkey) records.
+
+### Upgrading 1.3 → 1.4
+
+Release 1.4 is a regular update of the same stack — no data-service swap like 1.2 → 1.3 — and
+this runbook applies from 1.3 as well as from 1.3.1. The API still runs its migrations at
+start-up, and the nginx log rotation only takes effect once the stack is recreated:
+
+```bash
+# 1. an extra backup of your own on top of the automated rotation (docker/backup/RESTORE.md)
+./docker/backup/backup.sh
+
+# 2. fetch the 1.4 code, then recreate the stack — only this activates the log rotation
+#    (full client IP in the nginx access/error logs, deletion after at most 90 days)
+git checkout <1.4-tag-or-commit>
+docker/build.sh
+
+# 3. the two thinking-block migrations (20261228_thinking_blocks and
+#    20261228_thinking_blocks_unique) run automatically at API start — also on an
+#    existing database; nothing to run by hand
+docker ps --filter name=astronex-
+
+# 4. rebuild the wiki: the cover URLs changed (COVER_RENDER_VERSION 4). There is no shell
+#    command for this: sign in as admin and use "Build starten" in the CMS (Wiki Build).
+
+# 5. take both privacy texts into the CMS: the log text (full IP, deletion after at most
+#    90 days) and the thinking-block addendum — operator steps in the CMS, see CHANGELOG.md
+#    ("Beim Upgrade beachten")
+
+# 6. Argon2id note: passwords converted at their next successful login cannot be read by
+#    an older release — after a downgrade those accounts need a password reset
+
+# 7. verify: /health answers with the running release version, login works
+curl -fsS https://<your-host>/api/health | grep -E '"version":\s*"1\.4"'
+```
 
 ### Container identity and host prerequisites
 
@@ -152,7 +186,7 @@ There is no external CI/CD deployment pipeline in the repository. Image builds a
 ### Base images
 
 - **api** ([`docker/api.Dockerfile`](../docker/api.Dockerfile)): `ubuntu:24.04` with Python 3, a virtualenv at `/opt/venv` (`--system-site-packages` for the apt-provided GTK/GI/Cairo bindings), `requirements.lock.txt` installed via pip, the Astro-Nex font registered via `fc-cache`, and a non-root user `app` (UID/GID 1000).
-- **nginx** ([`docker/nginx.Dockerfile`](../docker/nginx.Dockerfile)): `alpine:3.24` with `nginx`, `certbot` and `curl`, running as UID 1000.
+- **nginx** ([`docker/nginx.Dockerfile`](../docker/nginx.Dockerfile)): `alpine:3.24` with `nginx`, `certbot`, `curl` and `logrotate`, running as UID 1000.
 - **db / valkey / frontend / wiki-builder**: stock upstream images (`postgres:18.7-alpine`, `valkey/valkey:9.2.1-alpine`, `node:24-alpine`).
 
 ### Scripts
@@ -262,7 +296,7 @@ VITE_ALLOWED_HOSTS=localhost,127.0.0.1,yourserver.local
 
 Without `DEV_SSL_CERT_PATH`/`DEV_SSL_KEY_PATH` the entrypoint looks for `/etc/nginx/dev-certs/localhost.local.pem` and `localhost.local-key.pem`; `.env.example` points to `astro-magister.local.pem`. The certificate files are local, untracked files — `docker/certs/` content is not in the repository. The mkcert CA must be trusted in the browser (run on the host, not inside the container). If the certificate files are missing, nginx falls back to plain HTTP even in dev mode.
 
-Nginx also trusts Cloudflare's published IP ranges as the source for the real client IP (`set_real_ip_from` in [`docker/nginx.conf`](../docker/nginx.conf)) and applies rate limits: 10 r/s per client IP on the `api` zone (`burst=50 nodelay`, used by `/api/` and the cover fallback); excess requests receive a JSON `429` response with `Retry-After: 60`. The request body limit is `client_max_body_size 20m`.
+Nginx also trusts Cloudflare's published IP ranges as the source for the real client IP (`set_real_ip_from` in [`docker/nginx.conf`](../docker/nginx.conf)) and applies rate limits: 10 r/s per client IP on the `api` zone (`burst=50 nodelay`, used by `/api/` and the cover fallback); only the cover previews (`/api/wiki/cover-preview`) use their own `coverpreview` zone (`10r/s`, `burst=100 nodelay`, Phase 71 D-10) so that opening the cover picker does not hit the `api` burst. Excess requests receive a JSON `429` response with `Retry-After: 60`. The request body limit is `client_max_body_size 20m`.
 
 ## Nginx Routing
 
@@ -279,7 +313,7 @@ location ^~ /api/ {
 }
 ```
 
-The `^~` modifier locks the namespace against future regex locations; it is functionally inert today, because the only regex locations match `/astro-wiki/`. The `rewrite` strips the `/api` prefix, so `POST /api/horoscope` reaches the API as `POST /horoscope` — the backend stays prefix-free and the Vite dev proxy (`^/api/` with the same strip, `app/frontend/vite.config.js`) is byte-identical to the edge. There is no second API location and no separate `/theme/` location: theme requests are `/api/theme/...` like every other API path.
+The `^~` modifier locks the namespace against future regex locations; it is functionally inert today, because the only regex locations match `/astro-wiki/`. The `rewrite` strips the `/api` prefix, so `POST /api/horoscope` reaches the API as `POST /horoscope` — the backend stays prefix-free and the Vite dev proxy (`^/api/` with the same strip, `app/frontend/vite.config.js`) is byte-identical to the edge. The one second API location is `location ^~ /api/wiki/cover-preview` (Phase 71, D-10): as the longest `^~` prefix it wins over `/api/`, repeats the same proxy block, but limits via the `coverpreview` zone (`burst=100`); it carries no own header directive and inherits the server-level header set like `/api/`. There is no separate `/theme/` location: theme requests are `/api/theme/...` like every other API path.
 
 `/sitemap.xml` is the one exception: `location = /sitemap.xml` proxies explicitly to `http://api:8000/sitemap.xml`, because the sitemap is generated by the API but has to live at the root for crawlers.
 
@@ -347,6 +381,8 @@ Automated daily backup (recommended cron entry):
 
 Backup directories are created relative to the project root (`backups/daily`, `backups/weekly`, `backups/monthly`) and are not Docker volumes — copy them off the host for off-site storage. Detailed restore steps and troubleshooting are in [`docker/backup/RESTORE.md`](../docker/backup/RESTORE.md).
 
+`docker_nginx_logs` / `<project>_nginx_logs` must not be included in long-term backups, because that would extend the 90-day retention.
+
 ## Rollback Procedure
 
 There is no automated deployment and no automated rollback; the local check run checks the stack, it does not deploy or revert it. To revert a bad deployment:
@@ -363,6 +399,8 @@ There is no automated deployment and no automated rollback; the local check run 
    ./docker/backup/restore.sh --filename=backups/weekly/astronex-<timestamp>.sql.gz --target=production
    ```
 4. **Restart and sanity-check** — `docker/start.sh`, then check `docker ps --filter name=astronex-` and the API health endpoint (`/api/health`).
+
+**Password hashes after a downgrade.** Since release 1.4, new and converted password hashes are stored as Argon2id (`$argon2id$`). Older releases cannot verify them. After a rollback, accounts whose password was set since then or was converted by a successful login need a password reset; there is no way back for these hashes.
 
 ### PostgreSQL 16 → 18.7 rollback
 
@@ -397,8 +435,8 @@ The dump in `backups/` is a one-off file that does not match the rotation patter
 No dedicated APM/error-tracking SDK (Sentry, Datadog, New Relic, OpenTelemetry) is configured in `requirements.txt` or the Docker images. Runtime observability relies on:
 
 - **Docker healthchecks** — `db` (`pg_isready`), `valkey` (`valkey-cli ping`), `api` (HTTP GET `http://localhost:8000/health`), `wiki-builder` (`nc -z localhost 9000`). `nginx` waits for the api healthcheck and the frontend container before starting. Check state with `docker ps --filter name=astronex-`.
-- **API health endpoint** — `GET /health` on the API (exposed via nginx at `/api/health`, GET only). It answers `{"status": "ok"}` or `"degraded"` with a `warnings` list (e.g. the Astro-Nex font is not readable, or entries from the database bootstrap report).
-- **Logs** — `docker logs -f astronex-<service>`; nginx access/error logs are written inside the nginx container (`/var/log/nginx/`); certbot renewal logs to `/var/log/certbot-renew.log` in the container.
+- **API health endpoint** — `GET /health` on the API (exposed via nginx at `/api/health`, GET only). It answers `{"status": "ok"}` or `"degraded"` with a `warnings` list (e.g. the Astro-Nex font is not readable, or entries from the database bootstrap report), and a `version` field with the running release version from `app/version.py`.
+- **Logs** — `docker logs -f astronex-<service>` for the other services; nginx access and error logs are files under `/var/log/nginx` on the volume `docker_nginx_logs`. The access log records the full client IP, ISO time, method, path without query string, status, bytes, referer and user agent (no `X-Forwarded-For`). The error log keeps nginx's default format and can contain the full request URL including attached query parameters for error and rate-limit entries. Daily `logrotate` inside the nginx container deletes them after at most 90 days (plus a `find` fallback; rotation recreates the active log files with `create 0644 1000 1000` and retries a failed reopen before the loop reports it; if the reopen keeps failing, the loop warns and retries it hourly until it succeeds). The api's access-log format is defined in `docker/uvicorn-log-config.json`, which `docker/docker-compose.yml` passes to both Uvicorn invocations with `--log-config`. It records time, method, path without query and status, and no client address; the formatter lives in `app/access_log.py`. All six services additionally use `json-file` with `max-size: 10m`, `max-file: "5"` (size-based, no age limit). These settings become effective after `docker/build.sh --force-recreate`. Certbot logs to `/var/log/certbot-renew.log` inside the nginx container (container-local, not part of the json-file 50 MB cap and not size-rotated); certbot's own `/var/log/letsencrypt/letsencrypt.log` uses certbot's internal rotating handler; both are lost when the container is recreated.
 - **Check scripts** — the hardening check (non-root, read-only rootfs, tmpfs, capabilities) and `scripts/check-security-headers.sh` (response headers, HTTPS health, 429 handling) verify a running stack; both exit `0` green, `1` on a finding, `2` when the check is not possible.
 - **systemd** — `sudo journalctl -u astronex.service` and `systemctl status astronex.service` for host-level service state.
 

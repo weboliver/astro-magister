@@ -997,7 +997,7 @@ copy_volume() {
 
 # Copy-Check: Quelle und Kopie sind beide schreibgeschuetzt gemountet; gemessen wird
 # die GLEICHHEIT Quelle zu Kopie, nicht ein eingefrorener Absolutwert. Die fuenf
-# Gleichheiten (files, bytes, dirs, PG_VERSION, Owner/Mode der Wurzel) plus der
+# Gleichheiten (files, bytes = Summe der Dateigroessen, dirs, PG_VERSION, Owner/Mode der Wurzel) plus der
 # Dateilisten-Diff sind das Gate; die Absolutzahlen darunter sind nur informativ und
 # duerfen einen Tausch nie blockieren, solange Quelle und Kopie uebereinstimmen.
 # Den Abschnittsmarker setzt der Aufrufer vor dieser Funktion.
@@ -1021,8 +1021,13 @@ copy_check() {
   docker run --rm --volume "${from_vol}:/from:ro" --volume "${to_vol}:/to:ro" --entrypoint sh "$image" -c '
     echo "files=$(find /from -type f | wc -l)"
     echo "files_copy=$(find /to -type f | wc -l)"
-    echo "bytes=$(du -sb /from | cut -f1)"
-    echo "bytes_copy=$(du -sb /to | cut -f1)"
+    # bytes = Summe der Groessen REGULAERER Dateien, nicht `du -sb`: du zaehlt die
+    # Groesse der Verzeichniseintraege mit, und die haengt von der Anlage-Historie ab
+    # (ext4-Verzeichnisse schrumpfen nie; `cp -a` legt Eintraege in anderer Reihenfolge
+    # an). Gemessen auf dem Server: Quelle 133065976 vs Kopie 133070072 — genau ein
+    # 4096-Byte-Verzeichnisblock bei gleicher Dateizahl. Das ist kein Datenunterschied.
+    echo "bytes=$(find /from -type f -exec stat -c %s {} + | awk "{s+=\$1} END{printf \"%d\", s}")"
+    echo "bytes_copy=$(find /to -type f -exec stat -c %s {} + | awk "{s+=\$1} END{printf \"%d\", s}")"
     echo "dirs=$(find /from -type d | wc -l)"
     echo "dirs_copy=$(find /to -type d | wc -l)"
     echo "PG_VERSION=$(cat /from/PG_VERSION)"
